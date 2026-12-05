@@ -46,6 +46,7 @@ fun SettingsScreen(
     onOpenBackup: () -> Unit,
     onOpenNotice: () -> Unit,
     onOpenCopyBlocklist: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
 ) {
     val context = LocalContext.current
 
@@ -195,6 +196,13 @@ fun SettingsScreen(
             item { SmallTitle("日志") }
             item {
                 GroupCard {
+                    BasicComponent(
+                        title = "运行诊断",
+                        summary = "核对规则类名、查看异常、导出日志",
+                        endActions = { NxbArrow() },
+                        onClick = onOpenDiagnostics,
+                    )
+                    GroupDivider()
                     BasicComponent(
                         title = "模块日志",
                         summary = "查看每次跳转的拦截 / 放行原因",

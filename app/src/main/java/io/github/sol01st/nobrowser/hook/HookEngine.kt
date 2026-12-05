@@ -390,7 +390,7 @@ internal object HookEngine {
                             // 返回 null 会让系统侧拆箱 NPE —— 那就是「点了没反应」的根因。
                             return if (result === PROCEED) chain.proceed() else 0
                         } catch (t: Throwable) {
-                            Log.w(TAG, "execStartActivity intercept error", t)
+                            XLog.w("execStartActivity intercept error", t)
                             return chain.proceed()
                         }
                     }
@@ -398,7 +398,7 @@ internal object HookEngine {
                 module.hook(method).intercept(hooker)
                 i("hooked execStartActivity/${params.size}")
             }
-        }.onFailure { Log.w(TAG, "hook execStartActivity failed: $it") }
+        }.onFailure { XLog.w("hook execStartActivity failed: $it") }
     }
 
     /**
@@ -437,7 +437,7 @@ internal object HookEngine {
             return try {
                 if (handleWebUrl(app, activity, web, url)) null else chain.proceed()
             } catch (t: Throwable) {
-                Log.w(TAG, "webview intercept error", t)
+                XLog.w("webview intercept error", t)
                 chain.proceed()
             }
         }
@@ -656,7 +656,7 @@ internal object HookEngine {
             val method = clazz.getDeclaredMethod(name, *params)
             module.hook(method).intercept(hooker)
             i("hooked $name/${params.size}")
-        }.onFailure { Log.w(TAG, "hook $name failed: $it") }
+        }.onFailure { XLog.w("hook $name failed: $it") }
     }
 
     private fun buildHooker(module: XposedModule) = object : XposedInterface.Hooker {
@@ -683,7 +683,7 @@ internal object HookEngine {
                     result
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "intercept error", t)
+                XLog.w("intercept error", t)
                 chain.proceed()
             }
         }
@@ -934,7 +934,7 @@ internal object HookEngine {
                             activity.startActivity(
                                 Intent(origin).putExtra(Constants.EXTRA_GUARD, true),
                             )
-                        }.onFailure { Log.w(TAG, "reopen client-only failed", it) }
+                        }.onFailure { XLog.w("reopen client-only failed", it) }
                     }
                 }
             }
@@ -1013,26 +1013,17 @@ internal object HookEngine {
                 started = runCatching { activity.startActivity(intent); true }.getOrDefault(false)
             }
             if (!started) {
-                dbgToast(activity, "没起来，改用浏览器")
                 i("dispatch blocked by host -> browser")
                 openExternal(activity, url)
             }
         }.onFailure {
             // ActivityNotFoundException / SecurityException 都走这里，退回浏览器保证有反应
-            dbgToast(activity, "失败 ${it.javaClass.simpleName}")
             i("dispatch failed: ${it.javaClass.simpleName} -> browser")
             runCatching { openExternal(activity, url) }
         }
         } finally {
             // 目标应用/浏览器已经起来，临时网页容器收掉（WebView 通道拦截时才有值）
             closeContainer(activity)
-        }
-    }
-
-    /** 临时诊断：release 包会删掉 Log，只能靠 Toast 看链路走到哪。 */
-    private fun dbgToast(context: Context, msg: String) {
-        runCatching {
-            android.widget.Toast.makeText(context.applicationContext, msg, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1252,7 +1243,7 @@ internal object HookEngine {
                 val ctx = activity.applicationContext
                 if (ctx != null) ctx.startActivity(view) else activity.startActivity(view)
             }
-        }.onFailure { Log.w(TAG, "open external failed", it) }
+        }.onFailure { XLog.w("open external failed", it) }
         // 浏览器已经起来，宿主为这条链接临时开的空白网页容器可以收掉了
         closeContainer(activity)
     }
@@ -1272,7 +1263,7 @@ internal object HookEngine {
             }
             context.applicationContext.startActivity(view)
             i("open detached (activity gone) url=$url")
-        }.onFailure { Log.w(TAG, "open external (detached) failed", it) }
+        }.onFailure { XLog.w("open external (detached) failed", it) }
     }
 
     /**
@@ -1323,9 +1314,9 @@ internal object HookEngine {
                 }
             }.toTypedArray()
             method.invoke(service, *args)
-            Log.i(TAG, "start external via ATM: ${intent.data}")
+            XLog.i("start external via ATM: ${intent.data}")
             true
-        }.onFailure { Log.w(TAG, "ATM start failed, fallback to context", it) }.getOrDefault(false)
+        }.onFailure { XLog.w("ATM start failed, fallback to context", it) }.getOrDefault(false)
     }
     /** 默认落点：可用区域中部偏下，单手拇指的自然位置。 */
     private val DEFAULT_CHOOSER_RATIO = 0.5f to 0.62f
@@ -1665,12 +1656,12 @@ internal object HookEngine {
                 if (openInside != null) {
                     // WebView 通道：宿主那个 Intent 里本来就没有地址，重开只会再出一张
                     // 空白页。真正的「应用内打开」是把刚被吞掉的这次加载放回去。
-                    runCatching { openInside() }.onFailure { Log.w(TAG, "open inside web failed", it) }
+                    runCatching { openInside() }.onFailure { XLog.w("open inside web failed", it) }
                 } else {
                     runCatching {
                         val again = Intent(origin).putExtra(Constants.EXTRA_GUARD, true)
                         activity.startActivity(again)
-                    }.onFailure { Log.w(TAG, "reopen inside failed", it) }
+                    }.onFailure { XLog.w("reopen inside failed", it) }
                 }
             }
             val externalSeg = segmentIcon(externalIconBmp, false, externalLabel) {
