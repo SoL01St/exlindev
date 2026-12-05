@@ -252,6 +252,7 @@ internal object HookEngine {
         hookMethod(module, activityClass, "startActivityForResult", arrayOf(intent, intType), hooker)
         hookMethod(module, activityClass, "startActivityForResult", arrayOf(intent, intType, bundle), hooker)
         installInstrumentationHook(module, loader)
+        installResumeTracking(module, loader)
         installWebViewHook(module, loader)
     }
 
@@ -307,7 +308,7 @@ internal object HookEngine {
     }.getOrNull()
 
     /** 当前进程栈顶（未 paused）的 Activity；取不到返回 null。 */
-    private fun topActivity(): Activity? = runCatching {
+    private fun topActivity(): Activity? = resumedActivity() ?: runCatching {
         val at = Class.forName("android.app.ActivityThread")
         val thread = at.getMethod("currentActivityThread").invoke(null)
         val map = at.getDeclaredField("mActivities").apply { isAccessible = true }
@@ -326,6 +327,76 @@ internal object HookEngine {
         }
         best
     }.getOrNull()
+
+    /**
+     * 当前真正处于 resumed 的页面。
+     *
+     * 反射 `ActivityThread.mActivities` 拿栈顶在部分机型/应用上不可靠（字段结构变化、
+     * 记录 paused 标记没跟着更新），微信就是典型：聊天页已在栈顶，读到的却还是
+     * LauncherUI。这里直接跟踪 `Activity.onResume/onPause`，比反射稳得多。
+     */
+    @Volatile
+    private var resumedRef: java.lang.ref.WeakReference<Activity>? = null
+
+    private fun resumedActivity(): Activity? {
+        val act = resumedRef?.get() ?: return null
+        if (act.isFinishing || act.isDestroyed) return null
+        return act
+    }
+
+    /**
+     * 「内容页面」：当前真正承载内容的那个 Activity。
+     *
+     * 微信的 LauncherUI 只是首页壳，聊天页 / 通讯录 / 发现 / 我 都是压在上面的独立 Activity。
+     * 点链接时微信用 Application Context 或 LauncherUI 发起，who 拿不到真正的来源，
+     * 只能靠栈来找：先取 resumed 且不是壳的页面，再退到栈里任意不是壳的页面。
+     * 这一条是「聊天里点链接被判成来源不匹配而放行」的根因修复。
+     */
+    private fun contentActivity(): Activity? {
+        val resumed = resumedActivity()
+        if (resumed != null && resumed.javaClass.name != MAIN_SHELL) return resumed
+        val found = runCatching {
+            val at = Class.forName("android.app.ActivityThread")
+            val thread = at.getMethod("currentActivityThread").invoke(null)
+            val map = at.getDeclaredField("mActivities").apply { isAccessible = true }
+                .get(thread) as? Map<*, *> ?: return null
+            var fallback: Activity? = null
+            for (record in map.values) {
+                val r = record ?: continue
+                val act = runCatching {
+                    r.javaClass.getDeclaredField("activity").apply { isAccessible = true }.get(r)
+                }.getOrNull() as? Activity ?: continue
+                if (act.isFinishing || act.isDestroyed) continue
+                if (act.javaClass.name == MAIN_SHELL) continue
+                val paused = runCatching {
+                    r.javaClass.getDeclaredField("paused").apply { isAccessible = true }.getBoolean(r)
+                }.getOrDefault(true)
+                if (!paused) return act
+                if (fallback == null) fallback = act
+            }
+            fallback
+        }.getOrNull()
+        return found ?: resumed
+    }
+
+    private fun installResumeTracking(module: XposedModule, loader: ClassLoader) {
+        val activityClass = runCatching { loader.loadClass("android.app.Activity") }.getOrNull() ?: return
+        val onResume = object : XposedInterface.Hooker {
+            override fun intercept(chain: XposedInterface.Chain): Any? {
+                (chain.getThisObject() as? Activity)?.let { resumedRef = java.lang.ref.WeakReference(it) }
+                return chain.proceed()
+            }
+        }
+        val onPause = object : XposedInterface.Hooker {
+            override fun intercept(chain: XposedInterface.Chain): Any? {
+                val act = chain.getThisObject() as? Activity
+                if (act != null && resumedRef?.get() === act) resumedRef = null
+                return chain.proceed()
+            }
+        }
+        hookMethod(module, activityClass, "onResume", emptyArray(), onResume)
+        hookMethod(module, activityClass, "onPause", emptyArray(), onPause)
+    }
 
     /**
      * 兜底通道：`Instrumentation.execStartActivity`。
@@ -369,14 +440,29 @@ internal object HookEngine {
                             // 微信的 LauncherUI 同时承载「微信/通讯录/发现/我」四个 tab，
                             // 拿它当发起方会把发现页、购物、游戏里点的链接也算成聊天入口。
                             // 这种 who 一律改用栈顶：聊天页在栈顶时仍然命中 ChattingUI。
+                            // 微信的 LauncherUI 同时承载「微信/通讯录/发现/我」四个 tab，
+                            // 拿它当发起方会把发现页、购物、游戏里点的链接也算成聊天入口。
+                            // 这种 who 一律改用栈顶：聊天页在栈顶时仍然命中 ChattingUI。
                             val owner: Activity = if (whoName == MAIN_SHELL) {
-                                topActivity() ?: whoActivity
+                                contentActivity() ?: whoActivity
                             } else if (whoActivity != null && matchedWho) {
                                 whoActivity
                             } else {
-                                topActivity() ?: whoActivity
+                                contentActivity() ?: topActivity() ?: whoActivity
                             } ?: return chain.proceed()
-                            val caller = owner.javaClass.name
+                            val rawCaller = owner.javaClass.name
+                            // 微信兜底：who 和栈里都只拿到 LauncherUI 时（微信常用 Application
+                            // Context 或首页壳起网页容器，聊天页这一刻可能还没 resume），不能按
+                            // 「来源不在名单」直接放行，否则聊天里点链接会整条漏掉。按内容入口
+                            // 继续判定，白名单 / 分发规则照常生效。
+                            val caller = if (rawCaller == MAIN_SHELL &&
+                                app.packageName == WECHAT_PACKAGE
+                            ) {
+                                d("shell-content pkg=${app.packageName} target=${intent.component?.className ?: intent.dataString?.take(40)}")
+                                SHELL_CONTENT_PROXY
+                            } else {
+                                rawCaller
+                            }
                             val bundle = if (bundleAt >= 0) args.getOrNull(bundleAt) as? Bundle else null
                             val result = handleIntent(app, owner, intent, bundle, caller)
                             // execStartActivity 返回 int（resultCode），吞掉时必须给 0，
@@ -708,6 +794,17 @@ internal object HookEngine {
         // 应用自己的页面切换明显「卡一下」。同一个 Intent 只判定一次。
         if (alreadyHandled(intent)) return PROCEED
         val bundle = args.getOrNull(args.size - 1) as? Bundle
+        // 微信聊天里点链接，真正调用 startActivity 的经常是首页壳 LauncherUI（聊天界面挂在
+        // 它里面，或由它代为发起），只按发起方判定会把聊天入口整条漏掉。这种情况下改用栈里
+        // 的内容页面；再退不到内容页面时按内容入口继续判定。
+        if (activity.javaClass.name == MAIN_SHELL && app.packageName == WECHAT_PACKAGE) {
+            val content = contentActivity()
+            if (content != null && content.javaClass.name != MAIN_SHELL) {
+                return handleIntent(app, content, intent, bundle, content.javaClass.name)
+            }
+            d("shell-content(activity) pkg=${app.packageName} caller=${activity.javaClass.name}")
+            return handleIntent(app, activity, intent, bundle, SHELL_CONTENT_PROXY)
+        }
         return handleIntent(app, activity, intent, bundle)
     }
 
@@ -726,6 +823,17 @@ internal object HookEngine {
 
     /** 微信常驻主界面：四个 tab 都在它里面，不能当「内容场景」的发起方。 */
     private const val MAIN_SHELL = "com.tencent.mm.ui.LauncherUI"
+
+    private const val WECHAT_PACKAGE = "com.tencent.mm"
+
+    /**
+     * 微信壳兜底用的「虚拟发起方」。
+     *
+     * who 与栈顶都只能拿到 LauncherUI 时，说明微信用 Application Context 或首页壳发起了
+     * 这次网页容器跳转；聊天页那一刻取不到，但内容入口判定不能因此丢掉。用规则表里已有的
+     * 聊天入口类名继续判定，日志会另外打一行 `shell-content` 标明这次是兜底进来的。
+     */
+    private const val SHELL_CONTENT_PROXY = "com.tencent.mm.ui.chatting.ChattingUI"
 
     /**
      * @return true 表示这个 Intent 已经判定过，调用方应直接放行。
