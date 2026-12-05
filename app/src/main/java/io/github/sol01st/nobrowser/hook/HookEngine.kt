@@ -33,6 +33,7 @@ import io.github.sol01st.nobrowser.core.BrowserResolver
 import io.github.sol01st.nobrowser.core.Constants
 import io.github.sol01st.nobrowser.core.DefaultRules
 import io.github.sol01st.nobrowser.core.DispatchRule
+import io.github.sol01st.nobrowser.core.EmbedPage
 import io.github.sol01st.nobrowser.core.LinkRule
 import io.github.sol01st.nobrowser.core.RulesCodec
 import io.github.sol01st.nobrowser.core.TargetApp
@@ -57,6 +58,14 @@ internal object HookEngine {
     private const val TAG = "ExLinkNoBrowser"
     private const val CONFIG_PATH = "/data/local/tmp/nxb_config.json"
     private val PROCEED = Any()
+
+    /** 当前显示中的胶囊。客户端专用页探测命中后靠它把胶囊关掉再放行。 */
+    @Volatile
+    private var activeChooser: Dialog? = null
+
+    /** 最近一次胶囊成功上屏的时间（elapsedRealtime）；用来判断「这次到底弹没弹出来」。 */
+    @Volatile
+    private var lastChooserShownAt: Long = 0L
 
     /**
      * 扫码 / 长按识别二维码的调用链特征。
@@ -231,6 +240,409 @@ internal object HookEngine {
         hookMethod(module, activityClass, "startActivity", arrayOf(intent, bundle), hooker)
         hookMethod(module, activityClass, "startActivityForResult", arrayOf(intent, intType), hooker)
         hookMethod(module, activityClass, "startActivityForResult", arrayOf(intent, intType, bundle), hooker)
+        // 网页容器在第一次绘制**之前**就藏起来：等 loadUrl 再藏已经画过一帧，用户看到的就是「闪一下屏」
+        hookMethod(module, activityClass, "onResume", arrayOf(), buildResumeHooker())
+        installInstrumentationHook(module, loader)
+        installWebViewHook(module, loader)
+    }
+
+    /** 即将打开的网页容器类名；onResume 一到就把它设成不可见。 */
+    @Volatile
+    private var pendingHideClass: String? = null
+
+    private fun buildResumeHooker() = object : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val activity = chain.getThisObject() as? Activity
+            if (activity != null) {
+                val cls = activity.javaClass.name
+                val pending = pendingHideClass
+                if (pending != null && pending == cls) {
+                    hideContainer(activity)
+                    // 用掉即清空：这个标记以前只在 WebView 通道释放时才清，残留下来会让
+                    // 之后每一次 startActivity 都 overridePendingTransition(0,0)，
+                    // 应用自己的页面切换全被砍掉动画（贴吧点赞页/会员中心那种「跳帧闪入」）。
+                    pendingHideClass = null
+                }
+            }
+            return chain.proceed()
+        }
+    }
+
+    /**
+     * 胶囊的宿主。
+     *
+     * QQ 点链接会先经过 `QQBrowserDelegationActivity` 这种**转发壳**：它是个透明壳，
+     * 启动完真正的浏览器就 finish。把 Dialog 挂上去，用户什么也看不到（表现为
+     * 「点了没反应、也不跳转」）。这里换成栈顶那个真正的页面。
+     */
+    private fun resolveHost(activity: Activity, caller: String): Activity {
+        if (!caller.contains("Delegation", ignoreCase = true)) return activity
+        val top = nonShellTopActivity()
+        return if (top != null && top !== activity && !top.isFinishing && !top.isDestroyed) top else activity
+    }
+
+    /** 宿主确实只有转发壳（马上要销毁）——这时候弹胶囊没有意义，直接给浏览器。 */
+    private fun hostIsShell(host: Activity): Boolean =
+        host.javaClass.name.contains("Delegation", ignoreCase = true)
+
+    /**
+     * 找一个能当胶囊宿主的页面，跳过 QQ 的转发壳。
+     *
+     * QQ 是单栈架构：聊天页其实是 `SplashActivity` 里的 Fragment，点链接时它会被
+     * 透明的 `QQBrowserDelegationActivity` 盖住（此时 SplashActivity 已 paused）。
+     * 所以先找「没 paused 的非壳」，找不到再退到「任意非壳」（paused 的窗口还在，
+     * 照样能显示 Dialog），最后才认壳。
+     */
+    private fun nonShellTopActivity(): Activity? = runCatching {
+        val at = Class.forName("android.app.ActivityThread")
+        val thread = at.getMethod("currentActivityThread").invoke(null)
+        val map = at.getDeclaredField("mActivities").apply { isAccessible = true }
+            .get(thread) as? Map<*, *> ?: return null
+        var pausedFallback: Activity? = null
+        var shellFallback: Activity? = null
+        for (record in map.values) {
+            val r = record ?: continue
+            val act = runCatching {
+                r.javaClass.getDeclaredField("activity").apply { isAccessible = true }.get(r)
+            }.getOrNull() as? Activity ?: continue
+            if (act.isFinishing || act.isDestroyed) continue
+            if (act.javaClass.name.contains("Delegation", ignoreCase = true)) {
+                shellFallback = act
+                continue
+            }
+            val paused = runCatching {
+                r.javaClass.getDeclaredField("paused").apply { isAccessible = true }.getBoolean(r)
+            }.getOrDefault(true)
+            if (!paused) return act
+            if (pausedFallback == null) pausedFallback = act
+        }
+        pausedFallback ?: shellFallback
+    }.getOrNull()
+
+    /** 当前进程栈顶（未 paused）的 Activity；取不到返回 null。 */
+    private fun topActivity(): Activity? = runCatching {
+        val at = Class.forName("android.app.ActivityThread")
+        val thread = at.getMethod("currentActivityThread").invoke(null)
+        val map = at.getDeclaredField("mActivities").apply { isAccessible = true }
+            .get(thread) as? Map<*, *> ?: return null
+        var best: Activity? = null
+        for (record in map.values) {
+            val r = record ?: continue
+            val paused = runCatching {
+                r.javaClass.getDeclaredField("paused").apply { isAccessible = true }.getBoolean(r)
+            }.getOrDefault(true)
+            if (paused) continue
+            val act = runCatching {
+                r.javaClass.getDeclaredField("activity").apply { isAccessible = true }.get(r)
+            }.getOrNull() as? Activity ?: continue
+            best = act
+        }
+        best
+    }.getOrNull()
+
+    /**
+     * 兜底通道：`Instrumentation.execStartActivity`。
+     *
+     * 所有 Activity 启动最终都汇到这里，包括用 Application Context 发起的那些。
+     * 百度贴吧点私聊里的链接就是走这条路：Activity 层 hook 完全看不到，
+     * 只有这一层能拿到「谁（页面）+ 跳去哪（Intent）」。已经在 Activity 层判定过的
+     * Intent 会被跳过，不会重复拦或重复打日志。
+     */
+    private fun installInstrumentationHook(module: XposedModule, loader: ClassLoader) {
+        runCatching {
+            val cls = loader.loadClass("android.app.Instrumentation")
+            val methods = cls.declaredMethods.filter { it.name == "execStartActivity" }
+            if (methods.isEmpty()) return
+            for (method in methods) {
+                val params = method.parameterTypes
+                val intentAt = params.indexOfFirst { it == Intent::class.java }
+                val whoAt = params.indexOfFirst { Context::class.java.isAssignableFrom(it) }
+                if (intentAt < 0 || whoAt < 0) continue
+                val activityAt = params.indexOfFirst { it == Activity::class.java }
+                val bundleAt = params.indexOfFirst { it == Bundle::class.java }
+                val hooker = object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        try {
+                            val args = chain.getArgs()
+                            val who = args.getOrNull(whoAt) as? Context ?: return chain.proceed()
+                            val intent = args.getOrNull(intentAt) as? Intent ?: return chain.proceed()
+                            if (intent.getBooleanExtra(Constants.EXTRA_GUARD, false)) return chain.proceed()
+                            if (alreadyHandled(intent)) return chain.proceed()
+                            val app = currentApp ?: return chain.proceed()
+                            if (who.packageName != app.packageName) return chain.proceed()
+                            // 发起方：who 命中 caller 名单就直接用它（最常见，零反射开销）；
+                            // 不命中（Application Context、或 QQ 单栈里的透明壳/常驻壳）时才去
+                            // 读栈顶。微信/QQ 常拿 LauncherUI 或 Application Context 起网页容器，
+                            // 只信 who 会把「聊天里点链接」判成来源不匹配而放行。
+                            // 绝不能拿「要启动的那个 Activity」当发起方，那是目标不是来源。
+                            val whoActivity = who as? Activity
+                            val owner = if (whoActivity != null &&
+                                app.callerRules().any { it.matches(whoActivity.javaClass.name) }
+                            ) {
+                                whoActivity
+                            } else {
+                                topActivity() ?: whoActivity ?: return chain.proceed()
+                            }
+                            val caller = owner.javaClass.name
+                            val bundle = if (bundleAt >= 0) args.getOrNull(bundleAt) as? Bundle else null
+                            val result = handleIntent(app, owner, intent, bundle, caller)
+                            // execStartActivity 返回 int（resultCode），吞掉时必须给 0，
+                            // 返回 null 会让系统侧拆箱 NPE —— 那就是「点了没反应」的根因。
+                            return if (result === PROCEED) chain.proceed() else 0
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "execStartActivity intercept error", t)
+                            return chain.proceed()
+                        }
+                    }
+                }
+                module.hook(method).intercept(hooker)
+                i("hooked execStartActivity/${params.size}")
+            }
+        }.onFailure { Log.w(TAG, "hook execStartActivity failed: $it") }
+    }
+
+    /**
+     * 补充通道：WebView 自己加载网页的那一刻。
+     *
+     * 有些应用（网易邮箱是典型）点链接时**不把 URL 放进 Intent**，而是先跳到自家
+     * 中转页、再用静态字段/内部通道把地址传给网页容器，`startActivity` 里能看到的
+     * 只有一个空 Intent——这就是 `skip(no-url)` 的来源。真正要打开的那条地址，
+     * 最终一定会落到网页容器的 `WebView.loadUrl`，从这里取最准。
+     */
+    private fun installWebViewHook(module: XposedModule, loader: ClassLoader) {
+        val webViewClass = runCatching { loader.loadClass("android.webkit.WebView") }.getOrNull() ?: return
+        val str = String::class.java
+        val map = Map::class.java
+        val webHooker = buildWebHooker(module)
+        hookMethod(module, webViewClass, "loadUrl", arrayOf(str), webHooker)
+        hookMethod(module, webViewClass, "loadUrl", arrayOf(str, map), webHooker)
+        // 有的容器不用 loadUrl，改走 loadDataWithBaseURL / postUrl，同样要判定
+        hookMethod(
+            module, webViewClass, "loadDataWithBaseURL",
+            arrayOf(str, str, str, str, str), webHooker,
+        )
+        hookMethod(
+            module, webViewClass, "postUrl",
+            arrayOf(str, ByteArray::class.java), webHooker,
+        )
+    }
+
+    private fun buildWebHooker(module: XposedModule) = object : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val web = chain.getThisObject() as? android.webkit.WebView ?: return chain.proceed()
+            val url = chain.getArgs().firstOrNull() as? String ?: return chain.proceed()
+            val activity = runCatching { web.context as? Activity }.getOrNull() ?: return chain.proceed()
+            runCatching { refreshConfig(module, activity.packageName) }
+            val app = currentApp ?: return chain.proceed()
+            return try {
+                if (handleWebUrl(app, activity, web, url)) null else chain.proceed()
+            } catch (t: Throwable) {
+                Log.w(TAG, "webview intercept error", t)
+                chain.proceed()
+            }
+        }
+    }
+
+    /**
+     * 网页容器里的加载判定。
+     *
+     * 只有**登记过的发起方**（caller 规则，含网页容器本身）才进入判定，其它 WebView
+     * 一律放行——应用自己渲染的站内页面、新闻流、广告位都不该被这条通道碰到。
+     * 命中就返回 true 吞掉 loadUrl，交给统一的 [deliver] 出口。
+     */
+    private fun handleWebUrl(
+        app: TargetApp,
+        activity: Activity,
+        web: android.webkit.WebView,
+        rawUrl: String,
+    ): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        val normalized = UrlUtil.normalize(rawUrl) ?: return false
+        // 胶囊左半边「应用内打开」会把这次加载原样放回来，不能再拦一遍（会无限弹）
+        if (passthroughUrl != null && passthroughUrl == normalized) {
+            passthroughUrl = null
+            releaseContainer(activity)
+            return false
+        }
+        if (!normalized.startsWith("http")) {
+            releaseContainer(activity)
+            return false
+        }
+        val caller = activity.javaClass.name
+        if (app.callerRules().none { it.matches(caller) }) return false
+
+        // 先解包再判白名单：容器里加载的可能是闲鱼 url-firewall 这类中转页，
+        // 域名本身在白名单里，先判会把真实外链整条放过去。
+        var openUrl = UrlUtil.unwrapRedirect(normalized)
+        if (openUrl == normalized && UrlUtil.isBareRelay(normalized)) {
+            pickRealUrl(activity.intent ?: Intent(), null, normalized)?.let { openUrl = it }
+        }
+
+        val activeWhite = app.whiteUrls.filter { it !in app.disabledWhiteUrls }
+        if (UrlUtil.matchWhite(openUrl, activeWhite)) {
+            d("webview-whitelisted pkg=${activity.packageName} url=$openUrl")
+            releaseContainer(activity)
+            return false
+        }
+
+        // 容器里加载的如果是「必须客户端打开」的页面，原样放行
+        if (EmbedPage.bypass(activity.packageName, openUrl)) {
+            i("webview-client-only pkg=${activity.packageName} url=$openUrl")
+            releaseContainer(activity)
+            return false
+        }
+        val hit = if (rulesEnabled) {
+            UrlUtil.matchDispatch(openUrl, dispatchRules, DispatchRule.FROM_CLICK)
+        } else {
+            null
+        }
+        i("intercept-webview pkg=${activity.packageName} caller=$caller url=$openUrl")
+        containerToClose = java.lang.ref.WeakReference(activity)
+        // 容器页面是宿主为这条链接刚建的，里面还没内容：先把它藏起来，别让用户对着
+        // 「加载中…」等胶囊。胶囊是独立的 Dialog 窗口，宿主 Activity 不可见也能正常显示。
+        hideContainer(activity)
+        // 兜底：1.5 秒内胶囊没弹出来（宿主窗口异常、Dialog 构造失败等），就把这次加载
+        // 原样放回去。只恢复可见性不重载的话，容器会永远停在「加载中…」空白页。
+        // 记录本次拦截的时刻：只有「这次之后压根没有胶囊上屏」才允许把加载放回去，
+        // 否则会把已经吞掉的页面又自己加载出来（表现就是「弹了胶囊、浏览器同时打开了」）。
+        val interceptAt = SystemClock.elapsedRealtime()
+        runCatching {
+            activity.window?.decorView?.postDelayed({
+                val shown = lastChooserShownAt >= interceptAt
+                if (!shown && activeChooser?.isShowing != true && containerToClose != null) {
+                    i("reload after no-chooser url=$openUrl")
+                    releaseContainer(activity)
+                    passthroughUrl = normalized
+                    runCatching { web.loadUrl(rawUrl) }
+                }
+            }, 1500)
+        }
+        // 吞掉 loadUrl 只是不让这一次加载继续，WebView 自己可能还排着一次加载/重绘
+        runCatching { web.stopLoading() }
+
+        // 短链（得物 dw4.co、淘宝 e.tb.cn 这类）必须先展开再匹配、再填模板；
+        // 展开是网络调用，不能占主线程。
+        if (hit != null && hit.resolve302) {
+            Thread {
+                val expanded = UrlUtil.followRedirects(openUrl)
+                var rule = hit
+                if (expanded != openUrl && hit.redistribute) {
+                    val other = UrlUtil.matchDispatch(expanded, dispatchRules, DispatchRule.FROM_CLICK)
+                    if (other != null && other !== hit) rule = other
+                }
+                val resolved = UrlUtil.expandDispatch(expanded, rule).ifBlank { expanded }
+                i("webview 302 $openUrl -> $expanded -> $resolved")
+                activity.runOnUiThread {
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        openExternalDetached(activity, resolved)
+                        return@runOnUiThread
+                    }
+                    deliver(
+                        activity = activity,
+                        app = app,
+                        origin = activity.intent ?: Intent(),
+                        url = resolved,
+                        destination = rule,
+                        openInside = {
+                            restoreContainer(activity)
+                            passthroughUrl = normalized
+                            web.loadUrl(rawUrl)
+                        },
+                    )
+                }
+            }.start()
+            return true
+        }
+
+        val finalUrl = if (hit != null) UrlUtil.expandDispatch(openUrl, hit).ifBlank { openUrl } else openUrl
+        deliver(
+            activity = activity,
+            app = app,
+            origin = activity.intent ?: Intent(),
+            url = finalUrl,
+            destination = hit,
+            openInside = {
+                restoreContainer(activity)
+                passthroughUrl = normalized
+                web.loadUrl(rawUrl)
+            },
+        )
+        return true
+    }
+
+    /**
+     * 藏掉空白容器：Activity 窗口不可见，下面的邮件页就露出来了。
+     *
+     * 网易在启动 InAppBrowser 之后还会刷新自己的标题栏，一次设置会被它改回来，
+     * 所以隔几个时间点重复设一次（只改可见性，不动布局，重复设置无副作用）。
+     */
+    private fun hideContainer(activity: Activity) {
+        val apply = Runnable {
+            runCatching {
+                val window = activity.window ?: return@runCatching
+                // 只藏 decorView 还会画窗口背景（主题色块）和启动动画，所以整窗透明：
+                // 背景置空 + alpha 0，系统合成时这一层完全看不见。
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0x00000000))
+                val lp = window.attributes
+                if (lp != null && lp.alpha != 0f) {
+                    lp.alpha = 0f
+                    window.attributes = lp
+                }
+                window.decorView?.visibility = View.INVISIBLE
+            }
+        }
+        apply.run()
+        val decor = runCatching { activity.window?.decorView }.getOrNull() ?: return
+        decor.postDelayed(apply, 120)
+        decor.postDelayed(apply, 400)
+        decor.postDelayed(apply, 900)
+        d("hide web container ${activity.javaClass.name}")
+    }
+
+    /** 胶囊左半边「应用内打开」时把容器放回来，继续在应用里渲染。 */
+    private fun restoreContainer(activity: Activity) {
+        runCatching {
+            val window = activity.window ?: return@runCatching
+            val lp = window.attributes
+            if (lp != null && lp.alpha == 0f) {
+                lp.alpha = 1f
+                window.attributes = lp
+            }
+            window.decorView?.visibility = View.VISIBLE
+            containerToClose = null
+            d("restore web container ${activity.javaClass.name}")
+        }
+    }
+
+    /** 这次加载不拦：容器该露就露，同时清掉「下一跳要隐藏」的标记。 */
+    private fun releaseContainer(activity: Activity) {
+        pendingHideClass = null
+        restoreContainer(activity)
+    }
+
+    /** 胶囊左半边放行时写一次，下一次同地址的 loadUrl 直接过。 */
+    @Volatile
+    private var passthroughUrl: String? = null
+
+    /** WebView 通道里被拦下的网页容器，等出口走完就关掉。 */
+    @Volatile
+    private var containerToClose: java.lang.ref.WeakReference<Activity>? = null
+
+    /**
+     * 关掉为这条链接临时开出来的网页容器。
+     *
+     * 胶囊是挂在容器 Activity 上的 Dialog，所以不能在拦截那一刻就关——必须等用户
+     * 点完胶囊（或规则直接跳转）之后。多次调用是安全的：关过一次就清空引用。
+     */
+    private fun closeContainer(activity: Activity) {
+        val ref = containerToClose ?: return
+        val target = ref.get() ?: run { containerToClose = null; return }
+        if (target !== activity) return
+        containerToClose = null
+        runCatching {
+            if (!target.isFinishing && !target.isDestroyed) target.finish()
+            d("close web container ${target.javaClass.name}")
+        }
     }
 
     private fun hookMethod(
@@ -256,7 +668,20 @@ internal object HookEngine {
             val app = currentApp ?: return chain.proceed()
             return try {
                 val result = handle(app, chain)
-                if (result === PROCEED) chain.proceed() else result
+                if (result === PROCEED) {
+                    val proceeded = chain.proceed()
+                    // 接下来要起的是网页容器：把它的进入动画一起关掉。
+                    // decorView 藏起来只是不画内容，窗口动画画的还是窗口背景，仍会闪一下。
+                    val targetCls = runCatching {
+                        (chain.getArgs().firstOrNull() as? Intent)?.component?.className
+                    }.getOrNull()
+                    if (activity != null && pendingHideClass != null && pendingHideClass == targetCls) {
+                        runCatching { activity.overridePendingTransition(0, 0) }
+                    }
+                    proceeded
+                } else {
+                    result
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "intercept error", t)
                 chain.proceed()
@@ -269,11 +694,48 @@ internal object HookEngine {
         val args = chain.getArgs()
         if (args.isEmpty()) return PROCEED
         val intent = args[0] as? Intent ?: return PROCEED
+        // 同一次点击会依次命中 startActivity / startActivityForResult 等多个重载，
+        // 每个重载都跑一遍完整判定（Uri 解析、白名单、解包…）纯粹是浪费，也会让
+        // 应用自己的页面切换明显「卡一下」。同一个 Intent 只判定一次。
+        if (alreadyHandled(intent)) return PROCEED
+        val bundle = args.getOrNull(args.size - 1) as? Bundle
+        return handleIntent(app, activity, intent, bundle)
+    }
+
+    /**
+     * 已判定过的 Intent，按**对象身份**去重。
+     *
+     * 不能用 WeakHashMap / HashMap：Intent.equals 是「内容相等」（action、data、component、
+     * extras…），用户在同一个聊天里点两次同一条链接，第二次会被误判成「已经处理过」而
+     * 直接放行。必须用 IdentityHashMap 比对象引用。
+     */
+    private val handledIntents = java.util.IdentityHashMap<Intent, Boolean>(16)
+    private val handledLock = Any()
+
+    /** @return true 表示这个 Intent 已经判定过，调用方应直接放行。 */
+    private fun alreadyHandled(intent: Intent): Boolean = synchronized(handledLock) {
+        if (handledIntents.size > 256) handledIntents.clear()
+        handledIntents.put(intent, true) != null
+    }
+
+    /**
+     * 判定主体，Activity 层与 Instrumentation 层共用。
+     *
+     * 有的应用（百度贴吧是典型）不走 `Activity.startActivity`，而是用 Application
+     * Context 直接拉起网页容器，Activity 层根本看不到，只能从 Instrumentation 兜住。
+     */
+    private fun handleIntent(
+        app: TargetApp,
+        activity: Activity,
+        intent: Intent,
+        bundle: Bundle?,
+        /** Instrumentation 层传入的真实发起方类名；为空则用 activity 自身。 */
+        callerOverride: String? = null,
+    ): Any? {
         if (intent.getBooleanExtra(Constants.EXTRA_GUARD, false)) return PROCEED
 
-        val bundle = args.getOrNull(args.size - 1) as? Bundle
         val pkg = activity.packageName
-        val caller = activity.javaClass.name
+        val caller = callerOverride ?: activity.javaClass.name
         val target = intent.component?.className
 
         val hasCallerPolicy = app.rules.any { it.enabled && it.isCaller() }
@@ -321,14 +783,10 @@ internal object HookEngine {
         }
         if (!rawUrl.startsWith("http")) return PROCEED
 
-        val activeWhite = app.whiteUrls.filter { it !in app.disabledWhiteUrls }
-        if (UrlUtil.matchWhite(rawUrl, activeWhite)) {
-            i("whitelisted pkg=$pkg url=$rawUrl")
-            return PROCEED
-        }
-
-        // 闲鱼 / QQ 邮箱 / 钉钉会把外链包在自家域名下跳转，交给浏览器前解包成真实地址，
-        // 否则用户在浏览器里只会看到提示页或接口报错（如 QQ 邮箱的 ret -5002 Invalid url）
+        // 闲鱼 / QQ 邮箱 / 钉钉会把外链包在自家域名下跳转，交给浏览器前先解包成真实地址，
+        // 否则用户在浏览器里只会看到提示页或接口报错（如 QQ 邮箱的 ret -5002 Invalid url）。
+        // 顺序很关键：**先解包、再判白名单**。中转页域名往往本身就在白名单里（闲鱼的
+        // h5.m.goofish.com、QQ 邮箱的 wx.mail.qq.com），先判白名单会把整条外链放过去。
         var openUrl = UrlUtil.unwrapRedirect(rawUrl)
         if (openUrl != rawUrl) {
             i("unwrap pkg=$pkg url=$rawUrl to=$openUrl")
@@ -346,7 +804,38 @@ internal object HookEngine {
             }
             openUrl = sniffed
         }
+
+        val activeWhite = app.whiteUrls.filter { it !in app.disabledWhiteUrls }
+        if (UrlUtil.matchWhite(openUrl, activeWhite)) {
+            i("whitelisted pkg=$pkg url=$openUrl")
+            return PROCEED
+        }
+
+        // 只能在客户端里打开的页面（微信服务通知的医保码、QQ 会员、钱包理财通…）：
+        // 地址特征或已缓存结论命中就直接放行，真正联网的探测在后台异步做。
+        if (EmbedPage.bypass(pkg, openUrl)) {
+            i("skip(client-only) pkg=$pkg url=$openUrl")
+            return PROCEED
+        }
+
+        // 到这里才确定要拦：把马上要起的网页容器记下来，下一跳 onResume 先藏掉，
+        // 用户就不会看到它先画一帧「加载中…」再消失的闪屏。
+        // 必须放在判定之后——放前面的话，连「放行」的页面也会被 hide 一次再 restore，
+        // 应用自己的页面就变成一开一闪（贴吧的点赞页/浏览历史就是这么被搞花的）。
+        if (target != null && target.contains("browser", true) &&
+            app.callerRules().any { it.matches(target) }
+        ) {
+            pendingHideClass = target
+        }
         i("intercept pkg=$pkg caller=$caller target=$target url=$openUrl")
+        // 转发壳当宿主会让胶囊消失：换成真实页面
+        val host = resolveHost(activity, caller)
+        if (hostIsShell(host)) {
+            // 除了壳之外一个能用的页面都没有：弹胶囊也没人看得见，至少把链接交出去
+            i("host is shell -> browser pkg=$pkg url=$openUrl")
+            openExternal(activity, openUrl)
+            return null
+        }
 
         // 链接去向：规则表为空时返回 null，后面走的还是原来那条「交给系统浏览器」的路。
         val hit = if (rulesEnabled) {
@@ -377,7 +866,7 @@ internal object HookEngine {
                         openExternalDetached(activity, finalUrl)
                         return@runOnUiThread
                     }
-                    deliver(activity, app, intent, finalUrl, target)
+                    deliver(host, app, intent, finalUrl, target)
                 }
             }.start()
             return null
@@ -388,7 +877,7 @@ internal object HookEngine {
         } else {
             openUrl
         }
-        deliver(activity, app, intent, finalUrl, hit)
+        deliver(host, app, intent, finalUrl, hit)
         return null
     }
 
@@ -407,6 +896,8 @@ internal object HookEngine {
         origin: Intent,
         url: String,
         destination: DispatchRule?,
+        /** WebView 通道（网易邮箱那类拿不到 Intent 地址的宿主）才传，用于「应用内打开」放行。 */
+        openInside: (() -> Unit)? = null,
     ) {
         // 宿主不一定在 UI 线程发起 startActivity：QQ 的 WebAccelerator 就整条跑在
         // thread_light_* 线程池里。胶囊是 Dialog、失败提示是 Toast，构造/显示都要求线程
@@ -422,12 +913,32 @@ internal object HookEngine {
                     openExternalDetached(activity, url)
                     return@runOnUiThread
                 }
-                deliver(activity, app, origin, url, destination)
+                deliver(activity, app, origin, url, destination, openInside)
             }
             return
         }
         when {
-            app.askEachTime -> showChooser(activity, origin, url, destination)
+            app.askEachTime -> {
+                showChooser(activity, origin, url, destination, openInside)
+                // 客户端专用页（微信网页授权、QQ 钱包这类）：先弹胶囊，不阻塞点击；
+                // 后台探到「浏览器打不开」就把胶囊关掉、原样放行，用户看到的是胶囊闪一下。
+                EmbedPage.probeAsync(activity.packageName, url) {
+                    val dialog = activeChooser ?: return@probeAsync
+                    if (!dialog.isShowing) return@probeAsync
+                    i("client-only auto release pkg=${activity.packageName} url=$url")
+                    runCatching { dialog.dismiss() }
+                    if (openInside != null) {
+                        runCatching { openInside() }
+                    } else {
+                        runCatching {
+                            activity.startActivity(
+                                Intent(origin).putExtra(Constants.EXTRA_GUARD, true),
+                            )
+                        }.onFailure { Log.w(TAG, "reopen client-only failed", it) }
+                    }
+                }
+            }
+
             destination != null -> openByRule(activity, url, destination)
             else -> openExternal(activity, url)
         }
@@ -441,6 +952,7 @@ internal object HookEngine {
      * 而不是点了没反应。
      */
     private fun openByRule(activity: Activity, url: String, rule: DispatchRule) {
+        try {
         val pkg = rule.target
         runCatching {
             if (pkg.isBlank() || !isPackageInstalled(activity, pkg)) {
@@ -510,6 +1022,10 @@ internal object HookEngine {
             dbgToast(activity, "失败 ${it.javaClass.simpleName}")
             i("dispatch failed: ${it.javaClass.simpleName} -> browser")
             runCatching { openExternal(activity, url) }
+        }
+        } finally {
+            // 目标应用/浏览器已经起来，临时网页容器收掉（WebView 通道拦截时才有值）
+            closeContainer(activity)
         }
     }
 
@@ -737,6 +1253,8 @@ internal object HookEngine {
                 if (ctx != null) ctx.startActivity(view) else activity.startActivity(view)
             }
         }.onFailure { Log.w(TAG, "open external failed", it) }
+        // 浏览器已经起来，宿主为这条链接临时开的空白网页容器可以收掉了
+        closeContainer(activity)
     }
 
     /**
@@ -1046,6 +1564,8 @@ internal object HookEngine {
         origin: Intent,
         url: String,
         destination: DispatchRule? = null,
+        /** WebView 通道专用：左半边「应用内打开」= 放行这次加载，而不是重开那个空 Intent。 */
+        openInside: (() -> Unit)? = null,
     ) {
         if (activity.isFinishing || activity.isDestroyed) {
             // 宿主页面已经没了：胶囊弹不出来，至少把链接交给浏览器，别吞掉
@@ -1142,10 +1662,16 @@ internal object HookEngine {
             }
 
             val insideSeg = segmentIcon(hostIconBmp, true, "应用内打开") {
-                runCatching {
-                    val again = Intent(origin).putExtra(Constants.EXTRA_GUARD, true)
-                    activity.startActivity(again)
-                }.onFailure { Log.w(TAG, "reopen inside failed", it) }
+                if (openInside != null) {
+                    // WebView 通道：宿主那个 Intent 里本来就没有地址，重开只会再出一张
+                    // 空白页。真正的「应用内打开」是把刚被吞掉的这次加载放回去。
+                    runCatching { openInside() }.onFailure { Log.w(TAG, "open inside web failed", it) }
+                } else {
+                    runCatching {
+                        val again = Intent(origin).putExtra(Constants.EXTRA_GUARD, true)
+                        activity.startActivity(again)
+                    }.onFailure { Log.w(TAG, "reopen inside failed", it) }
+                }
             }
             val externalSeg = segmentIcon(externalIconBmp, false, externalLabel) {
                 if (destination != null) openByRule(activity, url, destination) else openExternal(activity, url)
@@ -1187,6 +1713,10 @@ internal object HookEngine {
             val win = dialog.window ?: return@runCatching
             win.setBackgroundDrawableResource(android.R.color.transparent)
             win.setGravity(Gravity.TOP or Gravity.START)
+            // 窗口只有胶囊那么大：默认带 FLAG_NOT_TOUCH_MODAL，点「空白处」的事件会直接落到
+            // 宿主页面，Dialog 的 outside-touch 判定永远收不到 → 表现为点一下空白不消失、
+            // 还要点第二下。清掉它变成模态窗口，空白处一按就关，顺手挡住误触宿主页面。
+            win.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
             win.attributes = win.attributes.apply { dimAmount = 0.10f }
 
             val bounds = activity.windowManager.currentWindowMetrics.bounds
@@ -1224,6 +1754,9 @@ internal object HookEngine {
             applyPos((ratioX * maxX).toInt(), (ratioY * maxY).toInt())
 
             dialog.show()
+            activeChooser = dialog
+            lastChooserShownAt = SystemClock.elapsedRealtime()
+            dialog.setOnDismissListener { if (activeChooser === dialog) activeChooser = null }
 
             // 真正上屏后按实际尺寸再校正一次边界
             card.post {
@@ -1251,7 +1784,16 @@ internal object HookEngine {
                 val ry = if (maxY > 0) y.toFloat() / maxY else DEFAULT_CHOOSER_RATIO.second
                 saveChooserRatio(activity, rx, ry)
             }
-        }.onFailure { Log.w(TAG, "chooser failed", it) }
+        }.onFailure {
+            // release 包里 Log 被 R8 的 assumenosideeffects 删掉了，只能靠 Toast 暴露
+            runCatching {
+                android.widget.Toast.makeText(
+                    activity.applicationContext,
+                    "ExLink 胶囊失败: " + it.javaClass.simpleName + " " + (it.message ?: ""),
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
     }
 
     /**

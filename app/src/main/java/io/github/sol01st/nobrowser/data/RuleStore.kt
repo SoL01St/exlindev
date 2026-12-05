@@ -38,6 +38,7 @@ class RuleStore(context: Context) {
         "com.tencent.mobileqq",
         "com.tencent.mm",
         "com.tencent.androidqqmail",
+        "com.netease.mobimail",
         "com.baidu.tieba",
         "com.alibaba.android.rimet",
         "com.tencent.tim",
@@ -92,9 +93,13 @@ class RuleStore(context: Context) {
             val app = list[i]
             if (app.addedByUser) continue
             val def = defaults[app.packageName] ?: continue
+            // 白名单取并集：内置新增（如 wecity.qq.com、vip.qq.com）能补上，
+            // 用户自己加过的域名也不会在升级时被冲掉。
+            val mergedWhite = (def.whiteUrls + app.whiteUrls.filter { it !in def.whiteUrls })
+                .toMutableList()
             list[i] = app.copy(
                 rules = def.rules.toMutableList(),
-                whiteUrls = def.whiteUrls.toMutableList(),
+                whiteUrls = mergedWhite,
             )
         }
         sp.edit().putInt(KEY_RULES_VERSION, RULES_VERSION).commit()
@@ -313,7 +318,7 @@ class RuleStore(context: Context) {
         const val MAX_BACKUPS = 10
 
         /** 内置规则版本：改动 DefaultRules 后加一，老用户下次启动会自动刷新内置规则。 */
-        private const val RULES_VERSION = 15
+        private const val RULES_VERSION = 27
         private const val KEY_RULES_VERSION = "rulesVersion"
     }
 

@@ -154,6 +154,7 @@ object UrlUtil {
      */
     fun unwrapRedirect(url: String): String {
         return unwrapIdlefishRedirect(url).takeIf { it != url }
+            ?: unwrapTiebaRedirect(url)?.takeIf { it != url }
             ?: unwrapQqMailRedirect(url)?.takeIf { it != url }
             ?: unwrapDingTalkRedirect(url)?.takeIf { it != url }
             ?: url
@@ -213,6 +214,21 @@ object UrlUtil {
         if (BARE_RELAY_HOSTS.none { host == it || host.endsWith(".$it") }) return false
         // 能解出真实链接就不算空壳
         return unwrapRedirect(url) == url
+    }
+
+    /**
+     * 贴吧的外链校验页：
+     *   https://tieba.baidu.com/mo/q/checkurl?url=<真实链接>
+     * 就是「您即将离开贴吧…继续访问」那一页。它的域名就在贴吧白名单里，不解包的话
+     * 白名单会整条放行，用户点完只会进百度的提示页。
+     */
+    private fun unwrapTiebaRedirect(url: String): String? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host != "tieba.baidu.com" && !host.endsWith(".tieba.baidu.com")) return null
+        val path = (uri.path ?: "").lowercase()
+        if (!path.contains("checkurl")) return null
+        return decodeHttp(queryParam(uri, "url"))
     }
 
     /**

@@ -1,7 +1,7 @@
 package io.github.sol01st.nobrowser.core
 
 /**
- * 内置规则：首页默认接管的 7 个应用。
+ * 内置规则：首页默认接管的 8 个应用。
  *
  * 判定思路是「默认放行，只拦登记过的入口」：
  * - scope=caller（入口白名单）：只有这些**发起方**页面里跳出去的链接才进入判定。
@@ -29,9 +29,12 @@ object DefaultRules {
       "askEachTime": true,
       "rules": [
         { "activityName": "com.tencent.mobileqq.activity.QQBrowserDelegationActivity", "extrasKey": "url", "scope": "target" },
-        { "activityName": "com.tencent.mobileqq.activity.QQBrowserActivity", "extrasKey": "url", "scope": "target" }
+        { "activityName": "com.tencent.mobileqq.activity.QQBrowserActivity", "extrasKey": "url", "scope": "target" },
+        { "activityName": "com.tencent.mobileqq.activity.ChatActivity", "extrasKey": "url", "scope": "caller" },
+        { "activityName": "com.tencent.mobileqq.activity.miniaio.MiniChatActivity", "extrasKey": "url", "scope": "caller" },
+        { "activityName": "com.tencent.mobileqq.activity.QQBrowserDelegationActivity", "extrasKey": "ExAuto", "scope": "caller" }
       ],
-      "whiteUrl": [ "qzone.qq.com", "qun.qq.com", "jq.qq.com", "mqq.tenpay.com", "mp.qq.com", "yundong.qq.com", "ptlogin2.qq.com", "docs.qq.com", "pay.qq.com", "qqai.qq.com", "qfile.qq.com", "gamecenter.qq.com", "qm.qq.com", "weixin.qq.com", "wx.mail.qq.com" ]
+      "whiteUrl": [ "qzone.qq.com", "qun.qq.com", "jq.qq.com", "mqq.tenpay.com", "mp.qq.com", "yundong.qq.com", "ptlogin2.qq.com", "docs.qq.com", "pay.qq.com", "qqai.qq.com", "qfile.qq.com", "gamecenter.qq.com", "qm.qq.com", "weixin.qq.com", "wx.mail.qq.com", "vip.qq.com", "tencentwm.com", "q.qq.com" ]
     },
     {
       "appName": "微信",
@@ -46,7 +49,7 @@ object DefaultRules {
         { "activityName": "com.tencent.mm.plugin.sns.ui.SnsBrowseUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "*WebViewUI", "extrasKey": "ExDat", "scope": "target" }
       ],
-      "whiteUrl": [ "open.weixin.qq.com", "weixin.qq.com", "tenpay.com", "servicewechat.com", "wechatpay.cn" ]
+      "whiteUrl": [ "open.weixin.qq.com", "weixin.qq.com", "tenpay.com", "servicewechat.com", "wechatpay.cn", "wecity.qq.com", "tencentwm.com", "q.qq.com" ]
     },
     {
       "appName": "QQ邮箱",
@@ -63,6 +66,19 @@ object DefaultRules {
       "whiteUrl": [ "=mail.qq.com", "exmail.qq.com", "w.mail.qq.com" ]
     },
     {
+      "appName": "网易邮箱",
+      "packageName": "com.netease.mobimail",
+      "isUse": true, "isTest": false, "isUserBuild": false, "frequent": true,
+      "askEachTime": true,
+      "rules": [
+        { "activityName": "com.netease.mobimail.module.conversation.ConversationActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.netease.mobimail.module.notificationbar.handler.NotificationActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.netease.mail.inappbrowser.InAppBrowser", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.netease.mail.inappbrowser.InAppBrowser", "extrasKey": "ExDat", "scope": "target" }
+      ],
+      "whiteUrl": [ "mail.163.com", "mail.126.com", "mail.yeah.net", "mail.188.com", "webmail.163.com", "id.163.com", "reg.163.com", "mailtech.163.com" ]
+    },
+    {
       "appName": "百度贴吧",
       "packageName": "com.baidu.tieba",
       "isUse": true, "isTest": false, "isUserBuild": false, "frequent": true,
@@ -70,9 +86,12 @@ object DefaultRules {
       "rules": [
         { "activityName": "com.baidu.tieba.pb.pb.main.PbActivity", "extrasKey": "ExAuto", "scope": "caller" },
         { "activityName": "com.baidu.tieba.imMessageCenter.im.chat.PersonalChatActivity", "extrasKey": "ExAuto", "scope": "caller" },
-        { "activityName": "com.baidu.tbadk.browser.TBWebContainerActivity", "extrasKey": "ExDat", "scope": "target" }
+        { "activityName": "com.baidu.tieba.immessagecenter.chatgroup.grouppage.GroupChatActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.baidu.tieba.im.biz.aibot.AibotChatActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.baidu.tbadk.browser.TBWebContainerActivity", "extrasKey": "ExDat", "scope": "target" },
+        { "activityName": "com.baidu.tbadk.browser.TBWebContainerActivity", "extrasKey": "ExDat", "scope": "caller" }
       ],
-      "whiteUrl": []
+      "whiteUrl": [ "tieba.baidu.com", "tiebac.baidu.com", "im.tieba.baidu.com", "passport.baidu.com", "wappass.baidu.com" ]
     },
     {
       "appName": "钉钉",
@@ -81,11 +100,15 @@ object DefaultRules {
       "askEachTime": true,
       "rules": [
         { "activityName": "com.alibaba.android.dingtalkim.activities.ChatMsgActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.alibaba.alimei.mail.activity.MailDetailActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.alibaba.alimei.mail.activity.MailDetailV6Activity", "extrasKey": "ExAuto", "scope": "caller" },
         { "activityName": "com.alibaba.lightapp.runtime.activity.CommonWebViewActivity", "extrasKey": "ExDat", "scope": "target" },
         { "activityName": "com.alibaba.android.dingtalkim.views.immerse.ImmerseContainerActivityV2", "extrasKey": "ExDat", "scope": "target" },
-        { "activityName": "com.alibaba.android.rimet.biz.BrowserActivity", "extrasKey": "ExDat", "scope": "target" }
+        { "activityName": "com.alibaba.android.rimet.biz.BrowserActivity", "extrasKey": "ExDat", "scope": "target" },
+        { "activityName": "com.alibaba.android.rimet.biz.BrowserActivity", "extrasKey": "ExDat", "scope": "caller" },
+        { "activityName": "com.alibaba.lightapp.runtime.activity.CommonWebViewActivity", "extrasKey": "ExDat", "scope": "caller" }
       ],
-      "whiteUrl": [ "aliwork.com" ]
+      "whiteUrl": [ "aliwork.com", "dingtalk.com" ]
     },
     {
       "appName": "TIM",
@@ -94,9 +117,12 @@ object DefaultRules {
       "askEachTime": true,
       "rules": [
         { "activityName": "com.tencent.mobileqq.activity.QQBrowserDelegationActivity", "extrasKey": "url", "scope": "target" },
-        { "activityName": "com.tencent.mobileqq.activity.QQBrowserActivity", "extrasKey": "url", "scope": "target" }
+        { "activityName": "com.tencent.mobileqq.activity.QQBrowserActivity", "extrasKey": "url", "scope": "target" },
+        { "activityName": "com.tencent.mobileqq.activity.ChatActivity", "extrasKey": "url", "scope": "caller" },
+        { "activityName": "com.tencent.mobileqq.activity.miniaio.MiniChatActivity", "extrasKey": "url", "scope": "caller" },
+        { "activityName": "com.tencent.mobileqq.activity.QQBrowserDelegationActivity", "extrasKey": "ExAuto", "scope": "caller" }
       ],
-      "whiteUrl": [ "qzone.qq.com", "qun.qq.com", "jq.qq.com", "mqq.tenpay.com", "mp.qq.com", "yundong.qq.com", "ptlogin2.qq.com", "docs.qq.com", "pay.qq.com", "qqai.qq.com", "qfile.qq.com", "gamecenter.qq.com", "qm.qq.com", "weixin.qq.com" ]
+      "whiteUrl": [ "qzone.qq.com", "qun.qq.com", "jq.qq.com", "mqq.tenpay.com", "mp.qq.com", "yundong.qq.com", "ptlogin2.qq.com", "docs.qq.com", "pay.qq.com", "qqai.qq.com", "qfile.qq.com", "gamecenter.qq.com", "qm.qq.com", "weixin.qq.com", "vip.qq.com", "tencentwm.com", "q.qq.com" ]
     },
     {
       "appName": "闲鱼",
@@ -105,12 +131,18 @@ object DefaultRules {
       "askEachTime": true,
       "rules": [
         { "activityName": "com.idlefish.flutterbridge.flutterboost.boost.FishFlutterBoostActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.taobao.fleamarket.detail.activity.ItemDetailActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.taobao.fleamarket.detail.activity.FullScreenDetailActivity", "extrasKey": "ExAuto", "scope": "caller" },
+        { "activityName": "com.taobao.idlefish.webview.WebHybridActivity", "extrasKey": "ExDat", "scope": "caller" },
+        { "activityName": "com.taobao.idlefish.webview.WebHybridPopActivity", "extrasKey": "ExDat", "scope": "caller" },
+        { "activityName": "com.taobao.idlefish.webview.SystemWebViewActivity", "extrasKey": "ExDat", "scope": "caller" },
+        { "activityName": "com.taobao.idlefish.goosefish.GooseFishWebActivity", "extrasKey": "ExDat", "scope": "caller" },
         { "activityName": "com.taobao.idlefish.webview.WebHybridActivity", "extrasKey": "ExDat", "scope": "target" },
         { "activityName": "com.taobao.idlefish.webview.WebHybridPopActivity", "extrasKey": "ExDat", "scope": "target" },
         { "activityName": "com.taobao.idlefish.webview.SystemWebViewActivity", "extrasKey": "ExDat", "scope": "target" },
         { "activityName": "com.taobao.idlefish.goosefish.GooseFishWebActivity", "extrasKey": "ExDat", "scope": "target" }
       ],
-      "whiteUrl": []
+      "whiteUrl": [ "goofish.com", "2.taobao.com", "h5.m.goofish.com", "m.tb.cn" ]
     }
   ]
 }
