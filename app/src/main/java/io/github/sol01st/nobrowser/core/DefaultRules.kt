@@ -76,7 +76,7 @@ object DefaultRules {
         { "activityName": "com.netease.mail.inappbrowser.InAppBrowser", "extrasKey": "ExAuto", "scope": "caller" },
         { "activityName": "com.netease.mail.inappbrowser.InAppBrowser", "extrasKey": "ExDat", "scope": "target" }
       ],
-      "whiteUrl": [ "mail.163.com", "mail.126.com", "mail.yeah.net", "mail.188.com", "webmail.163.com", "id.163.com", "reg.163.com", "mailtech.163.com" ]
+      "whiteUrl": [ "mail.163.com", "mail.126.com", "mail.yeah.net", "mail.188.com", "webmail.163.com", "id.163.com", "reg.163.com", "mailtech.163.com", "126.net", "127.net", "netease.com", "163yun.com" ]
     },
     {
       "appName": "百度贴吧",

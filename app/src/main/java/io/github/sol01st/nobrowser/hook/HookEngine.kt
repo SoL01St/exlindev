@@ -459,6 +459,18 @@ internal object HookEngine {
         val caller = activity.javaClass.name
         if (app.callerRules().none { it.matches(caller) }) return false
 
+        // 同站导航放行：InAppBrowser 登记成 caller 后，内置浏览器每次主文档加载都会判定，
+        // 广告位/统计页/站内跳转会被误弹胶囊；只拦跨站那一次导航。
+        val curHost = runCatching { web.url?.let { java.net.URI(it).host?.lowercase() } }.getOrNull()
+        val newHost = UrlUtil.hostOf(normalized)
+        if (curHost != null && newHost != null &&
+            (curHost == newHost || newHost.endsWith("." + curHost) || curHost.endsWith("." + newHost))
+        ) {
+            d("webview-same-site pkg=${activity.packageName} $curHost -> $newHost")
+            releaseContainer(activity)
+            return false
+        }
+
         // 邮件详情页是站内页面（正文 + 一封邮件里的链接都在里面渲染），整条放行，
         // 不要去 extras 里嗅探「摘要里的文本链接」——那会把邮件卡片点击误判成外链。
         if (UrlUtil.isMailDetailRelay(normalized)) {
@@ -934,6 +946,19 @@ internal object HookEngine {
                 deliver(activity, app, origin, url, browserUrl, destination, openInside)
             }
             return
+        }
+        // 关闭「每次询问」时原来不探测：微信/QQ 的客户端专用页直接丢给浏览器。这里补最小路径，
+        // 先按原出口走，探到客户端专用再把用户拉回应用内。
+        if (!app.askEachTime && EmbedPage.isProbeHost(activity.packageName)) {
+            val back: () -> Unit = openInside ?: {
+                runCatching {
+                    activity.startActivity(Intent(origin).putExtra(Constants.EXTRA_GUARD, true))
+                }.onFailure { XLog.w("reopen client-only failed", it) }
+            }
+            EmbedPage.probeAsync(activity.packageName, url) {
+                i("client-only auto release (no-ask) pkg=${activity.packageName} url=$url")
+                runCatching { back() }
+            }
         }
         when {
             app.askEachTime -> {

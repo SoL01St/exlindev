@@ -67,8 +67,6 @@ object EmbedPage {
         "请在qq客户端打开",
         "请在qq中打开",
         "请用手机qq打开",
-        "请在客户端中打开",
-        "请在手机客户端打开",
     )
 
     /**
@@ -84,6 +82,9 @@ object EmbedPage {
     private val attempted = ConcurrentHashMap<String, Boolean>()
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** 该宿主是否有「只能在客户端打开」的页面（未开「每次询问」时也走探测）。 */
+    fun isProbeHost(pkg: String): Boolean = pkg in PROBE_PKGS
 
     /**
      * 已经确定的结论：这条链接该不该原样交给应用。
