@@ -69,6 +69,36 @@ object UiPrefs {
             .commit()
     }
 
+    private const val KEY_APPS_ORDER = "apps_order"
+
+    /**
+     * 应用页的自定义顺序（包名列表）。
+     *
+     * 空表示「没手动排过」：那时按默认规则排（已接管 → 未开启接管 → 未安装，组内按名称）。
+     * 一旦在排序模式里拖过，就以这里为准；新出现的应用追加在末尾。
+     */
+    fun appsOrder(context: Context): List<String> =
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getString(KEY_APPS_ORDER, null)
+            ?.split('\n')
+            ?.filter { it.isNotBlank() }
+            ?: emptyList()
+
+    fun setAppsOrder(context: Context, order: List<String>) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_APPS_ORDER, order.filter { it.isNotBlank() }.joinToString("\n"))
+            .commit()
+    }
+
+    /** 恢复默认排序：清掉手动顺序。 */
+    fun clearAppsOrder(context: Context) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_APPS_ORDER)
+            .commit()
+    }
+
     private const val KEY_SORT_PRECISION = "dispatch_sort_precision"
     private const val KEY_SORT_ENABLED = "dispatch_sort_enabled"
     private const val KEY_SORT_NAME = "dispatch_sort_name"

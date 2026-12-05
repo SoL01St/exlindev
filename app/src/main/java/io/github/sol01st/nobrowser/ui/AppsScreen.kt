@@ -1,8 +1,8 @@
 package io.github.sol01st.nobrowser.ui
 
-import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
-import top.yukonga.miuix.kmp.basic.TopAppBarState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,28 +19,47 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.boundsInWindow
-import top.yukonga.miuix.kmp.glass.GlassPopup
-import top.yukonga.miuix.kmp.glass.GlassPopupItem
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import io.github.sol01st.nobrowser.core.TargetApp
 import io.github.sol01st.nobrowser.data.InstalledApps
+import io.github.sol01st.nobrowser.data.UiPrefs
+import kotlinx.coroutines.withTimeoutOrNull
 import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Switch
+import top.yukonga.miuix.kmp.basic.TopAppBarState
+import top.yukonga.miuix.kmp.glass.GlassIconButton
+import top.yukonga.miuix.kmp.glass.GlassPopup
+import top.yukonga.miuix.kmp.glass.GlassPopupItem
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 
@@ -66,28 +85,169 @@ fun AppsScreen(
     onRemoveApp: (String) -> Unit,
     onBuiltInLongPress: () -> Unit,
     onAdd: () -> Unit,
+    onRefreshBuiltIn: () -> Unit,
 ) {
+    val context = LocalContext.current
     val installedMap = installed.associateBy { it.pkg }
-    val enabledCount = apps.count { it.enabled && it.packageName in installedMap }
-    // 内置应用始终显示；用户添加的应用即使关闭接管也保留；未安装的排在已安装之后
-    val visible = apps
-        .filter { it.packageName in defaultPkgs || it.enabled || it.addedByUser }
-        .sortedBy { if (it.packageName in installedMap) 0 else 1 }
+    val collator = remember { java.text.Collator.getInstance(java.util.Locale.CHINA) }
+
+    fun labelOf(app: TargetApp): String = installedMap[app.packageName]?.label ?: app.appName
+
+    /**
+     * 默认排序的组：0 = 已安装且接管中，1 = 已安装但关着接管，2 = 未安装。
+     * 「关掉接管的」和「没装的」都不参与判定，压在下面省得一排死条目占着首屏。
+     */
+    fun rankOf(app: TargetApp): Int = when {
+        app.packageName !in installedMap -> 2
+        !app.enabled -> 1
+        else -> 0
+    }
+
+    // 内置应用始终显示；用户添加的应用即使关闭接管也保留
+    val visible = apps.filter { it.packageName in defaultPkgs || it.enabled || it.addedByUser }
+
+    /** 手动排过的顺序（排序模式拖出来的）；空表示按默认规则排。 */
+    var customOrder by remember { mutableStateOf(UiPrefs.appsOrder(context)) }
+    var sortMode by remember { mutableStateOf(false) }
+    /** 拖动期间的临时顺序（包名）。松手才落盘。 */
+    var dragOrder by remember { mutableStateOf<List<String>?>(null) }
+    var dragKey by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
+    /** 实测行高：交换判定用半行高，写死 dp 会在不同字号下失准。 */
+    var rowHeightPx by remember { mutableIntStateOf(0) }
+
+    val sorted = remember(apps, installed, customOrder) {
+        val defaultSorted = visible.sortedWith { a, b ->
+            val d = rankOf(a) - rankOf(b)
+            if (d != 0) d else collator.compare(labelOf(a), labelOf(b))
+        }
+        if (customOrder.isEmpty()) {
+            defaultSorted
+        } else {
+            // 手动顺序优先；新出现的应用（刚添加、刚装上）按默认规则追加到末尾
+            val known = customOrder.mapNotNull { pkg -> visible.firstOrNull { it.packageName == pkg } }
+            val rest = defaultSorted.filter { it.packageName !in customOrder }
+            known + rest
+        }
+    }
+    val sortedNow = rememberUpdatedState(sorted)
+
+    val shown = dragOrder?.let { order ->
+        order.mapNotNull { pkg -> sorted.firstOrNull { it.packageName == pkg } }
+    } ?: sorted
+
+    fun saveOrder(order: List<String>) {
+        customOrder = order
+        UiPrefs.setAppsOrder(context, order)
+    }
+
+    /**
+     * 排序模式下的行拖动手势。
+     *
+     * 要点（和规则页拖动同一套经验）：
+     * - 位移只走 graphicsLayer，不改布局，指针相对坐标才不会被自己带偏；
+     * - 位移量用「屏幕坐标的差值」，不能用本地坐标差值（行跟着手走会互相抵消，表现为抖）；
+     * - pointerInput 的 key 不含顺序，拖动中读 [sortedNow] 拿最新顺序，否则松手写回旧快照。
+     */
+    fun dragModifier(pkg: String, coords: Array<LayoutCoordinates?>): Modifier = Modifier.pointerInput(pkg, shown.size) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            down.consume()
+            var aborted = false
+            withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val c = event.changes.firstOrNull { it.id == down.id }
+                        ?: event.changes.firstOrNull()
+                    if (c == null || !c.pressed ||
+                        (c.position - down.position).getDistance() > viewConfiguration.touchSlop
+                    ) {
+                        aborted = true
+                        break
+                    }
+                }
+            }
+            if (aborted) return@awaitEachGesture
+
+            val snapshot = sortedNow.value.map { it.packageName }
+            dragOrder = snapshot
+            dragKey = pkg
+            dragOffset = 0f
+
+            fun screenY(p: Offset): Float = coords[0]?.localToWindow(p)?.y ?: p.y
+            var lastY = screenY(down.position)
+            try {
+                while (true) {
+                    // 带超时：没有新事件时也走一轮，保证松手能被及时处理
+                    val event = withTimeoutOrNull(24) { awaitPointerEvent() } ?: continue
+                    val c = event.changes.firstOrNull { it.id == down.id }
+                        ?: event.changes.firstOrNull() ?: break
+                    if (!c.pressed) break
+                    c.consume()
+                    val sy = screenY(c.position)
+                    dragOffset += sy - lastY
+                    lastY = sy
+
+                    val list = dragOrder?.toMutableList() ?: break
+                    val from = list.indexOf(pkg)
+                    val h = if (rowHeightPx > 0) rowHeightPx.toFloat() else 200f
+                    if (from >= 0) {
+                        if (dragOffset > h / 2f && from < list.lastIndex) {
+                            val tmp = list[from]
+                            list[from] = list[from + 1]
+                            list[from + 1] = tmp
+                            dragOrder = list
+                            dragOffset -= h
+                        } else if (dragOffset < -h / 2f && from > 0) {
+                            val tmp = list[from]
+                            list[from] = list[from - 1]
+                            list[from - 1] = tmp
+                            dragOrder = list
+                            dragOffset += h
+                        }
+                    }
+                }
+            } finally {
+                val order = dragOrder
+                if (order != null) saveOrder(order)
+                dragOrder = null
+                dragKey = null
+                dragOffset = 0f
+            }
+        }
+    }
 
     // 长按菜单：锚定到被长按的那一行
     var menuPkg by remember { mutableStateOf<String?>(null) }
-    // 长按菜单锚点：弹层从这一行长出来，用窗口坐标
     var menuBounds by remember { mutableStateOf(Rect.Zero) }
-    // 官方折叠：MiuixScrollBehavior 驱动「大标题 → 上滑折叠成小标题」。
-    // 折叠状态由 AppRoot 持有的 TopAppBarState 承载，和列表位置活得一样长：
-    // 进出二级页返回时两者一起恢复，不会再出现「列表已滚到中间、大标题还展开」的标题压内容。
     val scrollBehavior = MiuixScrollBehavior(state = barState)
     NxbPageScaffold(
         title = ScreenTitle,
         largeTitle = ScreenTitle,
-        subtitle = "点击链接时选择用浏览器或应用打开",
+        subtitle = if (sortMode) "拖动调整顺序，完成后点右上角" else "点击链接时选择用浏览器或应用打开",
         fallbackBarHeight = 196.dp,
         scrollBehavior = scrollBehavior,
+        actions = {
+            GlassIconButton(
+                onClick = {
+                    if (sortMode) {
+                        // 退出排序模式：把当前临时顺序（若还在拖）也存下来
+                        dragOrder?.let { saveOrder(it) }
+                        dragOrder = null
+                        dragKey = null
+                        dragOffset = 0f
+                        sortMode = false
+                    } else {
+                        sortMode = true
+                    }
+                },
+            ) {
+                Icon(
+                    if (sortMode) Icons.Default.Check else Icons.Default.List,
+                    contentDescription = if (sortMode) "完成排序" else "排序",
+                )
+            }
+        },
         overlay = { bd ->
             val pkg = menuPkg
             if (pkg != null) {
@@ -109,84 +269,132 @@ fun AppsScreen(
         },
     ) { barHeight ->
         PullToRefresh(
-                isRefreshing = refreshing,
-                onRefresh = onRefresh,
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier.fillMaxSize(),
+            // 折叠由 PullToRefresh 统一驱动，不要再给 LazyColumn 挂 nestedScroll。
+            contentPadding = PaddingValues(top = barHeight),
+            topAppBarScrollBehavior = scrollBehavior,
+            refreshTexts = RefreshTexts,
+        ) {
+            LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
-                // 折叠由 PullToRefresh 统一驱动，不要再给 LazyColumn 挂 nestedScroll。
-                // contentPadding.top 只影响刷新指示器：让它落在顶栏下沿，而不是被顶栏盖住。
-                contentPadding = PaddingValues(top = barHeight),
-                topAppBarScrollBehavior = scrollBehavior,
-                refreshTexts = RefreshTexts,
+                contentPadding = PaddingValues(
+                    start = 0.dp,
+                    end = 0.dp,
+                    top = barHeight + 4.dp,
+                    bottom = listBottomPadding(180.dp),
+                ),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = 0.dp,
-                        end = 0.dp,
-                        top = barHeight + 4.dp,
-                        bottom = listBottomPadding(180.dp),
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    item { SmallTitle("已接管的应用") }
-                    if (!installedLoaded) {
-                        item {
-                            AppText(
-                                "正在读取应用列表…",
-                                fontSize = 13.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                modifier = Modifier.padding(start = 20.dp, top = 12.dp),
-                            )
-                        }
+                item { SmallTitle("已接管的应用") }
+                if (!installedLoaded) {
+                    item {
+                        AppText(
+                            "正在读取应用列表…",
+                            fontSize = 13.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(start = 20.dp, top = 12.dp),
+                        )
                     }
-                    items(visible, key = { it.packageName }) { app ->
-                        val inst = installedMap[app.packageName]
-                        val isInstalled = inst != null
-                        // 只有「用户手动添加」且「不在内置默认清单里」的应用才允许删除
-                        val removable = app.addedByUser && app.packageName !in defaultPkgs
-                        val rowBounds = remember { mutableStateOf(Rect.Zero) }
-                        Box(
-                            Modifier
-                                .animateItem()
-                                .onGloballyPositioned { rowBounds.value = it.boundsInWindow() },
-                        ) {
-                            NxbCard(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp),
-                                cornerRadius = 18.dp,
-                                onClick = { if (isInstalled) onOpen(app.packageName) },
-                                onLongClick = {
+                }
+                if (sortMode) {
+                    item {
+                        AppText(
+                            "长按任意一行后拖动调整顺序；顺序只影响本页显示，不影响拦截判定。",
+                            fontSize = 12.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 2.dp),
+                        )
+                    }
+                }
+                items(shown, key = { it.packageName }) { app ->
+                    val pkg = app.packageName
+                    val inst = installedMap[pkg]
+                    val isInstalled = inst != null
+                    // 只有「用户手动添加」且「不在内置默认清单里」的应用才允许删除
+                    val removable = app.addedByUser && pkg !in defaultPkgs
+                    val rowBounds = remember { mutableStateOf(Rect.Zero) }
+                    val coords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+                    val dragging = dragKey == pkg
+                    Box(
+                        Modifier
+                            .then(if (sortMode) Modifier.zIndex(if (dragging) 1f else 0f) else Modifier.animateItem())
+                            .graphicsLayer { translationY = if (dragging) dragOffset else 0f }
+                            .onGloballyPositioned { co ->
+                                coords[0] = co
+                                rowBounds.value = co.boundsInWindow()
+                                if (rowHeightPx == 0 && co.size.height > 0) rowHeightPx = co.size.height
+                            }
+                            .then(if (sortMode) dragModifier(pkg, coords) else Modifier),
+                    ) {
+                        NxbCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
+                            cornerRadius = 18.dp,
+                            onClick = if (sortMode) null else ({ if (isInstalled) onOpen(pkg) }),
+                            onLongClick = if (sortMode) {
+                                null
+                            } else {
+                                ({
                                     if (removable) {
                                         menuBounds = rowBounds.value
-                                        menuPkg = app.packageName
+                                        menuPkg = pkg
                                     } else {
                                         onBuiltInLongPress()
                                     }
+                                })
+                            },
+                        ) {
+                            BasicComponent(
+                                title = labelOf(app),
+                                // 应用页只表达「接不接管」；规则细节在规则页看，这里不再堆摘要
+                                summary = when {
+                                    !isInstalled -> "未安装"
+                                    !app.enabled -> "已关闭接管"
+                                    else -> null
                                 },
-                            ) {
-                                BasicComponent(
-                                    title = inst?.label ?: app.appName,
-                                    // 应用页只表达「接不接管」；规则细节在规则页看，这里不再堆摘要
-                                    summary = if (isInstalled) null else "未安装",
-                                    startAction = { AppIcon(app.packageName, size = 36.dp) },
-                                    endActions = {
+                                startAction = { AppIcon(pkg, size = 36.dp) },
+                                endActions = {
+                                    if (sortMode) {
+                                        // 排序模式里只留把手，避免误触开关或误入编辑页
+                                        Icon(
+                                            Icons.Default.Menu,
+                                            contentDescription = "拖动排序",
+                                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        )
+                                    } else {
                                         Switch(
                                             checked = isInstalled && app.enabled,
                                             enabled = isInstalled,
-                                            onCheckedChange = { if (isInstalled) onToggle(app.packageName, it) },
+                                            onCheckedChange = { if (isInstalled) onToggle(pkg, it) },
                                         )
                                         // 带开关又能点进编辑页的行：开关左边，右边留一个蓝底箭头
                                         NxbArrowStrong()
-                                    },
-                                )
-                            }
+                                    }
+                                },
+                            )
                         }
                     }
-                    item { Spacer(Modifier.height(8.dp)) }
                 }
+
+                // 内置规则的类名会随应用版本失效，给一个不用等发版的手动刷新入口
+                item {
+                    GroupCard(modifier = Modifier.padding(top = 6.dp)) {
+                        BasicComponent(
+                            title = "更新内置规则",
+                            summary = "按当前版本刷新内置应用的规则与白名单",
+                            endActions = { NxbArrow() },
+                            onClick = onRefreshBuiltIn,
+                        )
+                    }
+                }
+
+                item { Spacer(Modifier.height(8.dp)) }
             }
+        }
     }
 }
 
