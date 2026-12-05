@@ -251,32 +251,8 @@ internal object HookEngine {
         hookMethod(module, activityClass, "startActivity", arrayOf(intent, bundle), hooker)
         hookMethod(module, activityClass, "startActivityForResult", arrayOf(intent, intType), hooker)
         hookMethod(module, activityClass, "startActivityForResult", arrayOf(intent, intType, bundle), hooker)
-        // 网页容器在第一次绘制**之前**就藏起来：等 loadUrl 再藏已经画过一帧，用户看到的就是「闪一下屏」
-        hookMethod(module, activityClass, "onResume", arrayOf(), buildResumeHooker())
         installInstrumentationHook(module, loader)
         installWebViewHook(module, loader)
-    }
-
-    /** 即将打开的网页容器类名；onResume 一到就把它设成不可见。 */
-    @Volatile
-    private var pendingHideClass: String? = null
-
-    private fun buildResumeHooker() = object : XposedInterface.Hooker {
-        override fun intercept(chain: XposedInterface.Chain): Any? {
-            val activity = chain.getThisObject() as? Activity
-            if (activity != null) {
-                val cls = activity.javaClass.name
-                val pending = pendingHideClass
-                if (pending != null && pending == cls) {
-                    hideContainer(activity)
-                    // 用掉即清空：这个标记以前只在 WebView 通道释放时才清，残留下来会让
-                    // 之后每一次 startActivity 都 overridePendingTransition(0,0)，
-                    // 应用自己的页面切换全被砍掉动画（贴吧点赞页/会员中心那种「跳帧闪入」）。
-                    pendingHideClass = null
-                }
-            }
-            return chain.proceed()
-        }
     }
 
     /**
@@ -483,6 +459,14 @@ internal object HookEngine {
         val caller = activity.javaClass.name
         if (app.callerRules().none { it.matches(caller) }) return false
 
+        // 邮件详情页是站内页面（正文 + 一封邮件里的链接都在里面渲染），整条放行，
+        // 不要去 extras 里嗅探「摘要里的文本链接」——那会把邮件卡片点击误判成外链。
+        if (UrlUtil.isMailDetailRelay(normalized)) {
+            d("webview-mail-detail pkg=${activity.packageName} url=$normalized")
+            releaseContainer(activity)
+            return false
+        }
+
         // 先解包再判白名单：容器里加载的可能是闲鱼 url-firewall 这类中转页，
         // 域名本身在白名单里，先判会把真实外链整条放过去。
         var openUrl = UrlUtil.unwrapRedirect(normalized)
@@ -627,9 +611,8 @@ internal object HookEngine {
         }
     }
 
-    /** 这次加载不拦：容器该露就露，同时清掉「下一跳要隐藏」的标记。 */
+    /** 这次加载不拦：容器该露就露。 */
     private fun releaseContainer(activity: Activity) {
-        pendingHideClass = null
         restoreContainer(activity)
     }
 
@@ -687,20 +670,7 @@ internal object HookEngine {
             val app = currentApp ?: return chain.proceed()
             return try {
                 val result = handle(app, chain)
-                if (result === PROCEED) {
-                    val proceeded = chain.proceed()
-                    // 接下来要起的是网页容器：把它的进入动画一起关掉。
-                    // decorView 藏起来只是不画内容，窗口动画画的还是窗口背景，仍会闪一下。
-                    val targetCls = runCatching {
-                        (chain.getArgs().firstOrNull() as? Intent)?.component?.className
-                    }.getOrNull()
-                    if (activity != null && pendingHideClass != null && pendingHideClass == targetCls) {
-                        runCatching { activity.overridePendingTransition(0, 0) }
-                    }
-                    proceeded
-                } else {
-                    result
-                }
+                if (result === PROCEED) chain.proceed() else result
             } catch (t: Throwable) {
                 XLog.w("intercept error", t)
                 chain.proceed()
@@ -828,6 +798,12 @@ internal object HookEngine {
         if (openUrl != rawUrl) {
             i("unwrap pkg=$pkg url=$rawUrl to=$openUrl")
         } else if (UrlUtil.isBareRelay(rawUrl)) {
+            // QQ 邮箱的「邮件详情」页（wx.mail.qq.com/list/readtemplate）不是中转页：
+            // 正文就在里面，真实外链在 HTML 里。嗅探只会捞到卡片摘要里的文本链接，直接放行。
+            if (UrlUtil.isMailDetailRelay(rawUrl)) {
+                i("skip(mail-detail) pkg=$pkg url=$rawUrl")
+                return PROCEED
+            }
             // QQ 邮箱的 xmsafejump、钉钉的 common_webview.html 都是「空壳中转页」：
             // data 里只有页面地址，真实链接在 Intent 的其它字段里，反过去挖一次
             val sniffed = pickRealUrl(intent, bundle, rawUrl)
@@ -855,15 +831,10 @@ internal object HookEngine {
             return PROCEED
         }
 
-        // 到这里才确定要拦：把马上要起的网页容器记下来，下一跳 onResume 先藏掉，
-        // 用户就不会看到它先画一帧「加载中…」再消失的闪屏。
-        // 必须放在判定之后——放前面的话，连「放行」的页面也会被 hide 一次再 restore，
-        // 应用自己的页面就变成一开一闪（贴吧的点赞页/浏览历史就是这么被搞花的）。
-        if (target != null && target.contains("browser", true) &&
-            app.callerRules().any { it.matches(target) }
-        ) {
-            pendingHideClass = target
-        }
+        // 这里不再「提前标记要隐藏的容器」：本次 startActivity 会被吞掉，容器根本不会起来，
+        // 标记只会残留下来，等用户点胶囊「应用内打开」重放 Intent 时命中，把刚启动的容器
+        // 设成 alpha=0 且再也没有恢复路径——表现就是贴吧那种「页面一片空白」。
+        // 需要隐藏的场景只有 WebView 通道（先起来容器、再从 loadUrl 拦），那里自己 hide。
         i("intercept pkg=$pkg caller=$caller target=$target url=$openUrl")
         // 转发壳当宿主会让胶囊消失：换成真实页面
         val host = resolveHost(activity, caller)
@@ -1367,6 +1338,8 @@ internal object HookEngine {
 
     /** 长按多久后进入拖动；只有长按到点才会拖，不按不拖。 */
     private const val CHOOSER_LONG_PRESS_MS = 250L
+    /** 胶囊被取消（点外面/返回键）后多久检查容器是否还藏着，过了就放回来。 */
+    private const val DISMISS_RESTORE_DELAY_MS = 350L
 
     /** 允许拖出屏幕的水平余量。 */
     private const val CHOOSER_OVERSCROLL_DP = 16
@@ -1802,7 +1775,21 @@ internal object HookEngine {
             dialog.show()
             activeChooser = dialog
             lastChooserShownAt = SystemClock.elapsedRealtime()
-            dialog.setOnDismissListener { if (activeChooser === dialog) activeChooser = null }
+            dialog.setOnDismissListener {
+                if (activeChooser === dialog) activeChooser = null
+                // 用户没点任何一半（点胶囊外面、按返回键、Dialog 被系统收走）时，
+                // WebView 通道藏起来的那个容器没人负责放回来，会一直 alpha=0——就是白页。
+                // 延迟一点检查：点了左右两边的出口会自行 restore/close 并清掉登记。
+                activity.window?.decorView?.postDelayed({
+                    val stillTracked = synchronized(containerLock) {
+                        containersToClose.containsKey(activity)
+                    }
+                    if (stillTracked && !activity.isFinishing && !activity.isDestroyed) {
+                        i("restore after dismiss ${activity.javaClass.name}")
+                        restoreContainer(activity)
+                    }
+                }, DISMISS_RESTORE_DELAY_MS)
+            }
 
             // 真正上屏后按实际尺寸再校正一次边界
             card.post {

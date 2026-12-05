@@ -217,6 +217,23 @@ object UrlUtil {
     }
 
     /**
+     * QQ 邮箱的「邮件详情」页，形如：
+     *   https://wx.mail.qq.com/list/readtemplate?name=qq_login_jump.html&mailid=...
+     *
+     * 名字像中转页，其实它就是邮件正文本身——真正的外链在邮件 HTML 里，由 WebView 渲染，
+     * 不在 Intent 里。把它当空壳去 extras 里嗅探，只会把 ARK 卡片摘要里的文本链接
+     * （GitHub 通知正文里的 github.com/settings/...）捞出来当成点击目标，误弹胶囊。
+     * 所以这种地址一律按站内页处理，不嗅探、不拦。
+     */
+    fun isMailDetailRelay(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host != "wx.mail.qq.com" && !host.endsWith(".mail.qq.com")) return false
+        val path = (uri.path ?: "").lowercase()
+        return path.contains("readtemplate")
+    }
+
+    /**
      * 贴吧的外链校验页：
      *   https://tieba.baidu.com/mo/q/checkurl?url=<真实链接>
      * 就是「您即将离开贴吧…继续访问」那一页。它的域名就在贴吧白名单里，不解包的话
