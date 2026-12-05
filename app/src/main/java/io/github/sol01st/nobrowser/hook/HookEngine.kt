@@ -88,6 +88,17 @@ internal object HookEngine {
     @Volatile
     private var loggingEnabled = true
 
+    /**
+     * 胶囊图标缓存：`尺寸|包名` -> 位图。
+     *
+     * `getApplicationIcon` 要解析 AdaptiveIcon，再光栅化成 28dp 位图，每次弹胶囊跑一遍
+     * 有明显开销（连着点几条链接能感觉到）。key 带上像素尺寸：换分辨率或折叠屏时不能复用。
+     */
+    private val chooserIconCache = android.util.LruCache<String, android.graphics.Bitmap>(24)
+
+    /** 目标应用名缓存，省掉每次弹胶囊都查一次 PackageManager。 */
+    private val chooserLabelCache = HashMap<String, String>()
+
     private fun d(msg: String) {
         if (!loggingEnabled) return
         Log.d(TAG, msg)
@@ -459,8 +470,9 @@ internal object HookEngine {
         if (activity.isFinishing || activity.isDestroyed) return false
         val normalized = UrlUtil.normalize(rawUrl) ?: return false
         // 胶囊左半边「应用内打开」会把这次加载原样放回来，不能再拦一遍（会无限弹）
-        if (passthroughUrl != null && passthroughUrl == normalized) {
-            passthroughUrl = null
+        val pendingPassthrough = synchronized(containerLock) { passthroughUrls[activity] }
+        if (pendingPassthrough != null && pendingPassthrough == normalized) {
+            synchronized(containerLock) { passthroughUrls.remove(activity) }
             releaseContainer(activity)
             return false
         }
@@ -497,7 +509,7 @@ internal object HookEngine {
             null
         }
         i("intercept-webview pkg=${activity.packageName} caller=$caller url=$openUrl")
-        containerToClose = java.lang.ref.WeakReference(activity)
+        synchronized(containerLock) { containersToClose[activity] = true }
         // 容器页面是宿主为这条链接刚建的，里面还没内容：先把它藏起来，别让用户对着
         // 「加载中…」等胶囊。胶囊是独立的 Dialog 窗口，宿主 Activity 不可见也能正常显示。
         hideContainer(activity)
@@ -509,10 +521,11 @@ internal object HookEngine {
         runCatching {
             activity.window?.decorView?.postDelayed({
                 val shown = lastChooserShownAt >= interceptAt
-                if (!shown && activeChooser?.isShowing != true && containerToClose != null) {
+                val stillPending = synchronized(containerLock) { containersToClose.containsKey(activity) }
+                if (!shown && activeChooser?.isShowing != true && stillPending) {
                     i("reload after no-chooser url=$openUrl")
                     releaseContainer(activity)
-                    passthroughUrl = normalized
+                    synchronized(containerLock) { passthroughUrls[activity] = normalized }
                     runCatching { web.loadUrl(rawUrl) }
                 }
             }, 1500)
@@ -545,7 +558,7 @@ internal object HookEngine {
                         destination = rule,
                         openInside = {
                             restoreContainer(activity)
-                            passthroughUrl = normalized
+                            synchronized(containerLock) { passthroughUrls[activity] = normalized }
                             web.loadUrl(rawUrl)
                         },
                     )
@@ -563,7 +576,7 @@ internal object HookEngine {
             destination = hit,
             openInside = {
                 restoreContainer(activity)
-                passthroughUrl = normalized
+                synchronized(containerLock) { passthroughUrls[activity] = normalized }
                 web.loadUrl(rawUrl)
             },
         )
@@ -609,7 +622,7 @@ internal object HookEngine {
                 window.attributes = lp
             }
             window.decorView?.visibility = View.VISIBLE
-            containerToClose = null
+            synchronized(containerLock) { containersToClose.remove(activity) }
             d("restore web container ${activity.javaClass.name}")
         }
     }
@@ -620,13 +633,20 @@ internal object HookEngine {
         restoreContainer(activity)
     }
 
-    /** 胶囊左半边放行时写一次，下一次同地址的 loadUrl 直接过。 */
-    @Volatile
-    private var passthroughUrl: String? = null
+    /**
+     * 容器级状态按 Activity 分开记。
+     *
+     * 以前是单例字段：同一个应用同时开出两个网页容器（邮件里连开两个链接、贴吧点开
+     * 两个帖子）时，后一个的拦截会盖掉前一个，重放/关闭可能作用到错的容器上。
+     * WeakHashMap 不持有已销毁的 Activity。
+     */
+    private val containerLock = Any()
 
-    /** WebView 通道里被拦下的网页容器，等出口走完就关掉。 */
-    @Volatile
-    private var containerToClose: java.lang.ref.WeakReference<Activity>? = null
+    /** 胶囊左半边放行时写一次，下一次同地址的 loadUrl 直接过。 */
+    private val passthroughUrls = java.util.WeakHashMap<Activity, String>()
+
+    /** WebView 通道里被拦下、等出口走完就要关掉的容器。 */
+    private val containersToClose = java.util.WeakHashMap<Activity, Boolean>()
 
     /**
      * 关掉为这条链接临时开出来的网页容器。
@@ -635,13 +655,12 @@ internal object HookEngine {
      * 点完胶囊（或规则直接跳转）之后。多次调用是安全的：关过一次就清空引用。
      */
     private fun closeContainer(activity: Activity) {
-        val ref = containerToClose ?: return
-        val target = ref.get() ?: run { containerToClose = null; return }
-        if (target !== activity) return
-        containerToClose = null
+        // 只有这个 Activity 自己登记过容器才关，避免误关用户正常的页面
+        val tracked = synchronized(containerLock) { containersToClose.remove(activity) != null }
+        if (!tracked) return
         runCatching {
-            if (!target.isFinishing && !target.isDestroyed) target.finish()
-            d("close web container ${target.javaClass.name}")
+            if (!activity.isFinishing && !activity.isDestroyed) activity.finish()
+            d("close web container ${activity.javaClass.name}")
         }
     }
 
@@ -709,13 +728,31 @@ internal object HookEngine {
      * extras…），用户在同一个聊天里点两次同一条链接，第二次会被误判成「已经处理过」而
      * 直接放行。必须用 IdentityHashMap 比对象引用。
      */
-    private val handledIntents = java.util.IdentityHashMap<Intent, Boolean>(16)
+    private val handledIntents = java.util.IdentityHashMap<Intent, Long>(16)
     private val handledLock = Any()
 
-    /** @return true 表示这个 Intent 已经判定过，调用方应直接放行。 */
+    /** 同一条 Intent 的判定结果只保留这么久；超过就当没判过。 */
+    private const val HANDLED_TTL_MS = 3000L
+
+    /**
+     * @return true 表示这个 Intent 已经判定过，调用方应直接放行。
+     *
+     * 以前超 256 条直接 clear()，清空那一瞬间旧 Intent 会被重新判定一次（同一条链接
+     * 一秒内被应用触发多次的情况下能观察到重复胶囊）。现在只清过期项，极端情况才整体清。
+     */
     private fun alreadyHandled(intent: Intent): Boolean = synchronized(handledLock) {
-        if (handledIntents.size > 256) handledIntents.clear()
-        handledIntents.put(intent, true) != null
+        val now = SystemClock.elapsedRealtime()
+        if (handledIntents.size > 128) {
+            handledIntents.entries.removeAll { now - it.value > HANDLED_TTL_MS }
+            if (handledIntents.size > 128) handledIntents.clear()
+        }
+        val prev = handledIntents[intent]
+        if (prev != null && now - prev < HANDLED_TTL_MS) {
+            true
+        } else {
+            handledIntents[intent] = now
+            false
+        }
     }
 
     /**
@@ -1591,27 +1628,45 @@ internal object HookEngine {
                 return bmp
             }
 
-            val hostIcon = runCatching {
+            /** 取图标 + 光栅化，命中缓存直接复用。 */
+            fun cachedIcon(pkg: String?, loader: () -> android.graphics.drawable.Drawable?): android.graphics.Bitmap? {
+                if (pkg == null) return null
+                val key = iconPx.toString() + "|" + pkg
+                chooserIconCache.get(key)?.let { return it }
+                val bmp = runCatching { loader()?.let { rasterize(it) } }.getOrNull()
+                if (bmp != null) chooserIconCache.put(key, bmp)
+                return bmp
+            }
+
+            fun cachedLabel(pkg: String): String? {
+                chooserLabelCache[pkg]?.let { return it }
+                val label = runCatching {
+                    val info = activity.packageManager.getApplicationInfo(pkg, 0)
+                    activity.packageManager.getApplicationLabel(info).toString()
+                }.getOrNull()
+                if (label != null) chooserLabelCache[pkg] = label
+                return label
+            }
+
+            val hostIconBmp = cachedIcon(activity.packageName) {
                 activity.packageManager.getApplicationIcon(activity.packageName)
-            }.getOrNull()
-            val hostIconBmp = hostIcon?.let { bmp -> runCatching { rasterize(bmp) }.getOrNull() }
+            }
 
             // 右半边：命中去向规则时换成目标应用的图标，没命中仍是系统默认浏览器。
             // 目标没装或图标取不到时安静退回浏览器图标，不能让整个胶囊因为一次取图标失败就不弹。
             val targetPackage = destination?.target?.takeIf { it.isNotBlank() }
-            val targetIcon = targetPackage?.let { pkg ->
-                runCatching { activity.packageManager.getApplicationIcon(pkg) }.getOrNull()
+            val externalLabel = targetPackage?.let { cachedLabel(it) } ?: "浏览器打开"
+            val externalIconBmp = if (targetPackage != null) {
+                cachedIcon(targetPackage) {
+                    activity.packageManager.getApplicationIcon(targetPackage)
+                }
+            } else {
+                // 默认浏览器图标按「浏览器包名」缓存；拿不到包名（会走系统选择器）时不缓存，
+                // 直接用通用图形，和原来的行为一致
+                val browserPkg = runCatching { BrowserResolver.resolve(activity) }.getOrNull()
+                cachedIcon(browserPkg) { defaultBrowserIcon(activity) }
+                    ?: runCatching { rasterize(BrowserGlyphDrawable(glyphColor)) }.getOrNull()
             }
-            val externalLabel = targetPackage?.let { pkg ->
-                runCatching {
-                    val info = activity.packageManager.getApplicationInfo(pkg, 0)
-                    activity.packageManager.getApplicationLabel(info).toString()
-                }.getOrNull()
-            } ?: "浏览器打开"
-            val browserIcon = defaultBrowserIcon(activity)
-            val externalIconBmp = runCatching {
-                rasterize(targetIcon ?: browserIcon ?: BrowserGlyphDrawable(glyphColor))
-            }.getOrNull()
 
             val dialog = Dialog(activity)
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
