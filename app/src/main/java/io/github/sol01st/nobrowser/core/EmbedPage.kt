@@ -36,7 +36,8 @@ object EmbedPage {
 
     private const val CONNECT_TIMEOUT = 3000
     private const val READ_TIMEOUT = 3000
-    private const val MAX_BODY = 24 * 1024
+    /** 正文只看开头 4KB：客户端专用提示页都是极短的跳转页，24KB 纯属浪费流量。 */
+    private const val MAX_BODY = 4 * 1024
     private const val MAX_HOPS = 5
 
     private const val UA =
@@ -70,11 +71,17 @@ object EmbedPage {
         "请在手机客户端打开",
     )
 
-    /** host -> 是否客户端专用。只增不删，超过上限整体清空（很少发生）。 */
+    /**
+     * key（host + 前两段路径）-> 已确认「客户端专用」。
+     *
+     * 只存 true：同一域名下不同路径结论可能相反（`open.weixin.qq.com` 既有授权入口也有普通页），
+     * 按 host 缓存会把一个路径的结论套到全站，导致整站漏拦；而把 false 也缓存，一次网络抖动
+     * 或风控误判就会让这个路径永久漏拦 —— 漏拦是最难被发现的失败方式。
+     */
     private val cache = ConcurrentHashMap<String, Boolean>()
 
-    /** host -> 正在探测，避免同一域名被并发探多次。 */
-    private val probing = ConcurrentHashMap<String, Boolean>()
+    /** key -> 已尝试过探测。同一路径只探一次，避免反复请求对方服务器。 */
+    private val attempted = ConcurrentHashMap<String, Boolean>()
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
@@ -86,11 +93,12 @@ object EmbedPage {
     fun bypass(pkg: String, url: String): Boolean {
         if (pkg !in PROBE_PKGS) return false
         if (!url.startsWith("http", ignoreCase = true)) return false
-        val host = UrlUtil.hostOf(url) ?: return false
-        cache[host]?.let { return it }
+        val key = cacheKey(url) ?: return false
+        cache[key]?.let { return it }
         val lower = url.lowercase()
         if (CLIENT_URL_MARKS.any { lower.contains(it) }) {
-            cache[host] = true
+            // 地址本身就带授权特征，不用联网就能定论
+            remember(key)
             return true
         }
         return false
@@ -99,30 +107,71 @@ object EmbedPage {
     /**
      * 后台探一次；判定为客户端专用时在主线程回调 [onClientOnly]。
      *
-     * 同一 host 已有结论（无论真假）都不再探测。回调时机取决于网络，宿主必须自己确认
-     * 「现在放行还合不合适」（比如胶囊是不是还开着）。
+     * 同一个 key（host + 前两段路径）只探一次；只有「确认是客户端专用」才留结论，
+     * 探不出结果（超时、连不上）会放开重试。带一次性凭据的链接直接不探。
+     *
+     * 回调时机取决于网络，宿主必须自己确认「现在放行还合不合适」（比如胶囊是不是还开着）。
      */
     fun probeAsync(pkg: String, url: String, onClientOnly: () -> Unit) {
         if (pkg !in PROBE_PKGS) return
         if (!url.startsWith("http", ignoreCase = true)) return
-        val host = UrlUtil.hostOf(url) ?: return
-        cache[host]?.let { known ->
-            if (known) mainHandler.post { runCatching { onClientOnly() } }
+        val key = cacheKey(url) ?: return
+        cache[key]?.let {
+            mainHandler.post { runCatching { onClientOnly() } }
             return
         }
-        if (probing.putIfAbsent(host, true) != null) return
+        // 带一次性凭据的链接不探：GET 这一下可能把领取/确认/退订这类凭据真的用掉。
+        // 这类页面极少是「请用客户端打开」，宁可少判一次也不替用户消耗链接。
+        if (hasOneShotParam(url)) return
+        if (attempted.putIfAbsent(key, true) != null) return
         Thread({
             var result = false
+            var failed = false
             try {
                 result = lookClientOnly(url)
             } catch (t: Throwable) {
+                failed = true
                 Log.w(TAG, "embed probe failed: $url", t)
             }
-            if (cache.size > 512) cache.clear()
-            cache[host] = result
-            probing.remove(host)
+            when {
+                // 确认是客户端专用：留结论
+                result -> remember(key)
+                // 网络抖动 / 超时这类没得出结论的，放开重试；正常返回 false 才算「探过了」
+                failed -> attempted.remove(key)
+            }
+            if (attempted.size > 512) attempted.clear()
             if (result) mainHandler.post { runCatching { onClientOnly() } }
         }, "ExLink-embed-probe").apply { isDaemon = true }.start()
+    }
+
+    private fun remember(key: String) {
+        if (cache.size > 512) cache.clear()
+        cache[key] = true
+    }
+
+    /** host + 前两段路径：同域不同路径分别留结论，避免整站一刀切。 */
+    private fun cacheKey(url: String): String? = runCatching {
+        val u = URL(url)
+        val segs = u.path.orEmpty().split('/').filter { it.isNotEmpty() }.take(2)
+        u.host.lowercase() + "/" + segs.joinToString("/")
+    }.getOrNull()
+
+    /**
+     * 明确的凭据参数名。
+     *
+     * 刻意不收 timestamp / expire 这类几乎每条链接都带的字段 —— 那会把所有链接都挡在探测之外，
+     * 等于关掉这个功能。只认真正「用一次就失效」的那几个。
+     */
+    private val ONE_SHOT_PARAMS = listOf(
+        "token=", "access_token=", "id_token=", "sign=", "signature=",
+        "ticket=", "code=", "nonce=", "auth=", "share_token=", "invite=",
+    )
+
+    private fun hasOneShotParam(url: String): Boolean {
+        val query = url.substringAfter('?', "").substringBefore('#')
+        if (query.isEmpty()) return false
+        val lower = query.lowercase()
+        return ONE_SHOT_PARAMS.any { lower.contains(it) }
     }
 
     // ---------- 探测实现 ----------
@@ -138,6 +187,7 @@ object EmbedPage {
                 connectTimeout = CONNECT_TIMEOUT
                 readTimeout = READ_TIMEOUT
                 requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-" + (MAX_BODY - 1))
                 setRequestProperty("User-Agent", UA)
                 setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
                 setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
