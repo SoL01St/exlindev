@@ -531,7 +531,7 @@ internal object HookEngine {
                 i("webview 302 $openUrl -> $expanded -> $resolved")
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) {
-                        openExternalDetached(activity, resolved)
+                        openExternalDetached(activity, expanded)
                         return@runOnUiThread
                     }
                     deliver(
@@ -539,6 +539,7 @@ internal object HookEngine {
                         app = app,
                         origin = activity.intent ?: Intent(),
                         url = resolved,
+                        browserUrl = expanded,
                         destination = rule,
                         openInside = {
                             restoreContainer(activity)
@@ -557,6 +558,7 @@ internal object HookEngine {
             app = app,
             origin = activity.intent ?: Intent(),
             url = finalUrl,
+            browserUrl = openUrl,
             destination = hit,
             openInside = {
                 restoreContainer(activity)
@@ -871,10 +873,10 @@ internal object HookEngine {
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) {
                         // 展开要联网，慢的时候宿主可能已经退出；链接不能就这么丢掉
-                        openExternalDetached(activity, finalUrl)
+                        openExternalDetached(activity, expanded)
                         return@runOnUiThread
                     }
-                    deliver(host, app, intent, finalUrl, target)
+                    deliver(host, app, intent, finalUrl, expanded, target)
                 }
             }.start()
             return null
@@ -885,7 +887,7 @@ internal object HookEngine {
         } else {
             openUrl
         }
-        deliver(host, app, intent, finalUrl, hit)
+        deliver(host, app, intent, finalUrl, openUrl, hit)
         return null
     }
 
@@ -903,6 +905,14 @@ internal object HookEngine {
         app: TargetApp,
         origin: Intent,
         url: String,
+        /**
+         * 浏览器出口用的地址：**规则展开之前**的原始网页地址。
+         *
+         * [url] 可能已经被 expandDispatch 换成了 `meituanwaimai://…` 这类 app scheme，
+         * 浏览器不认，交给系统只会被转给对应应用——胶囊右半边长按「用浏览器打开」
+         * 看起来就像又打开了目标应用。
+         */
+        browserUrl: String,
         destination: DispatchRule?,
         /** WebView 通道（网易邮箱那类拿不到 Intent 地址的宿主）才传，用于「应用内打开」放行。 */
         openInside: (() -> Unit)? = null,
@@ -918,16 +928,16 @@ internal object HookEngine {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) {
-                    openExternalDetached(activity, url)
+                    openExternalDetached(activity, browserUrl)
                     return@runOnUiThread
                 }
-                deliver(activity, app, origin, url, destination, openInside)
+                deliver(activity, app, origin, url, browserUrl, destination, openInside)
             }
             return
         }
         when {
             app.askEachTime -> {
-                showChooser(activity, origin, url, destination, openInside)
+                showChooser(activity, origin, url, browserUrl, destination, openInside)
                 // 客户端专用页（微信网页授权、QQ 钱包这类）：先弹胶囊，不阻塞点击；
                 // 后台探到「浏览器打不开」就把胶囊关掉、原样放行，用户看到的是胶囊闪一下。
                 EmbedPage.probeAsync(activity.packageName, url) {
@@ -947,8 +957,8 @@ internal object HookEngine {
                 }
             }
 
-            destination != null -> openByRule(activity, url, destination)
-            else -> openExternal(activity, url)
+            destination != null -> openByRule(activity, url, browserUrl, destination)
+            else -> openExternal(activity, browserUrl)
         }
     }
 
@@ -959,13 +969,19 @@ internal object HookEngine {
      * 启动入口被系统拒绝，这几种情况用户看到的都应该是「浏览器打开了网页」，
      * 而不是点了没反应。
      */
-    private fun openByRule(activity: Activity, url: String, rule: DispatchRule) {
+    private fun openByRule(
+        activity: Activity,
+        url: String,
+        /** 原始网页地址：所有「退回浏览器」的兜底都用它，url 可能已经是浏览器打不开的 scheme。 */
+        browserUrl: String,
+        rule: DispatchRule,
+    ) {
         try {
         val pkg = rule.target
         runCatching {
             if (pkg.isBlank() || !isPackageInstalled(activity, pkg)) {
                 i("target missing: $pkg -> browser")
-                openExternal(activity, url)
+                openExternal(activity, browserUrl)
                 return
             }
 
@@ -1010,7 +1026,7 @@ internal object HookEngine {
 
             if (intent == null) {
                 i("no launch intent for $pkg -> browser")
-                openExternal(activity, url)
+                openExternal(activity, browserUrl)
                 return
             }
 
@@ -1022,12 +1038,12 @@ internal object HookEngine {
             }
             if (!started) {
                 i("dispatch blocked by host -> browser")
-                openExternal(activity, url)
+                openExternal(activity, browserUrl)
             }
         }.onFailure {
             // ActivityNotFoundException / SecurityException 都走这里，退回浏览器保证有反应
             i("dispatch failed: ${it.javaClass.simpleName} -> browser")
-            runCatching { openExternal(activity, url) }
+            runCatching { openExternal(activity, browserUrl) }
         }
         } finally {
             // 目标应用/浏览器已经起来，临时网页容器收掉（WebView 通道拦截时才有值）
@@ -1564,13 +1580,15 @@ internal object HookEngine {
         activity: Activity,
         origin: Intent,
         url: String,
+        /** 原始网页地址：右半边「用浏览器打开」只能用它，url 可能已被规则换成 app scheme。 */
+        browserUrl: String,
         destination: DispatchRule? = null,
         /** WebView 通道专用：左半边「应用内打开」= 放行这次加载，而不是重开那个空 Intent。 */
         openInside: (() -> Unit)? = null,
     ) {
         if (activity.isFinishing || activity.isDestroyed) {
             // 宿主页面已经没了：胶囊弹不出来，至少把链接交给浏览器，别吞掉
-            openExternalDetached(activity, url)
+            openExternalDetached(activity, browserUrl)
             return
         }
         runCatching {
@@ -1693,7 +1711,9 @@ internal object HookEngine {
                 }
             }
             val externalSeg = segmentIcon(externalIconBmp, false, externalLabel) {
-                if (destination != null) openByRule(activity, url, destination) else openExternal(activity, url)
+                // 这条链接没命中去向规则时才走到右边：此时 url 与 browserUrl 一般是同一个。
+                if (destination != null) openByRule(activity, url, browserUrl, destination)
+                else openExternal(activity, browserUrl)
             }
             // 右半边的「这次就想用浏览器」出口：长按 250ms 后不动、直接松手。
             // 以前是挂在 icon 上的 OnLongClickListener（500ms），既跟拖动的 250ms 打架，
@@ -1701,7 +1721,10 @@ internal object HookEngine {
             card.onLongPressIdle = { rightSide ->
                 if (rightSide) {
                     runCatching { dialog.dismiss() }
-                    openExternal(activity, url)
+                    // 长按右半边 = 「这次就用浏览器」：必须给原始 http 地址。
+                    // 拿展开后的 meituanwaimai:// 之类交给 ACTION_VIEW，浏览器不认，
+                    // 系统会把它转给唯一能处理的应用，看起来就像又打开了目标应用。
+                    openExternal(activity, browserUrl)
                 }
             }
 
