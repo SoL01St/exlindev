@@ -1777,16 +1777,17 @@ internal object HookEngine {
             lastChooserShownAt = SystemClock.elapsedRealtime()
             dialog.setOnDismissListener {
                 if (activeChooser === dialog) activeChooser = null
-                // 用户没点任何一半（点胶囊外面、按返回键、Dialog 被系统收走）时，
-                // WebView 通道藏起来的那个容器没人负责放回来，会一直 alpha=0——就是白页。
-                // 延迟一点检查：点了左右两边的出口会自行 restore/close 并清掉登记。
+                // 用户没点任何一半（点胶囊外面、按返回键、Dialog 被系统收走）＝ 放弃这次跳转。
+                // WebView 通道拦下时宿主已经把容器起好了，但那次 loadUrl 被吞掉，里面是空的：
+                // 光把容器放回可见就是一个「加载中…」的空白页（网易邮箱就是这样），所以直接关掉。
+                // 延迟一点检查：点了左右两边的出口会自行 restore / close 并清掉登记。
                 activity.window?.decorView?.postDelayed({
                     val stillTracked = synchronized(containerLock) {
                         containersToClose.containsKey(activity)
                     }
                     if (stillTracked && !activity.isFinishing && !activity.isDestroyed) {
-                        i("restore after dismiss ${activity.javaClass.name}")
-                        restoreContainer(activity)
+                        i("close after dismiss ${activity.javaClass.name}")
+                        closeContainer(activity)
                     }
                 }, DISMISS_RESTORE_DELAY_MS)
             }
