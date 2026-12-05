@@ -570,17 +570,6 @@ fun AppRoot() {
                                     tap()
                                     route = Route.Add
                                 },
-                                onRefreshBuiltIn = {
-                                    val changed = store.forceMigrateBuiltInRules()
-                                    persist(store.load())
-                                    HintState.show(
-                                        if (changed > 0) {
-                                            "已更新 $changed 个内置应用的规则"
-                                        } else {
-                                            "内置规则已是最新"
-                                        },
-                                    )
-                                },
                             )
                         } else if (currentTab == Tab.Rules) {
                             DispatchScreen(

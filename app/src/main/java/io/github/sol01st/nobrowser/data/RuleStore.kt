@@ -108,38 +108,6 @@ class RuleStore(context: Context) {
         android.util.Log.i("ExLinkNoBrowser", "built-in rules migrated to v$RULES_VERSION")
     }
 
-    /**
-     * 手动「更新内置规则」：不等 [RULES_VERSION] 变化，立刻把内置应用的规则与白名单
-     * 刷成当前 APK 里的版本，并保存 + 标记需要重新下发配置。
-     *
-     * 和自动迁移同一套逻辑：只动非用户添加的应用，白名单取并集（用户自己加过的域名不丢），
-     * 用户改过的开关与顺序保留。
-     *
-     * @return 实际刷新了几个应用（0 表示没有内置应用或全部已是最新）。
-     */
-    fun forceMigrateBuiltInRules(): Int {
-        val list = load()
-        val defaults = defaultApps().associateBy { it.packageName }
-        var changed = 0
-        for (i in list.indices) {
-            val app = list[i]
-            if (app.addedByUser) continue
-            val def = defaults[app.packageName] ?: continue
-            val mergedWhite = (def.whiteUrls + app.whiteUrls.filter { it !in def.whiteUrls })
-                .toMutableList()
-            val same = app.rules == def.rules && app.whiteUrls.toSet() == mergedWhite.toSet()
-            list[i] = app.copy(
-                rules = def.rules.toMutableList(),
-                whiteUrls = mergedWhite,
-            )
-            if (!same) changed++
-        }
-        sp.edit().putInt(KEY_RULES_VERSION, RULES_VERSION).commit()
-        save(list)
-        justMigrated = true
-        return changed
-    }
-
     fun templateFor(packageName: String): TargetApp? =
         RulesCodec.decode(DefaultRules.JSON).firstOrNull { it.packageName == packageName }
 

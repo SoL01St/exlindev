@@ -85,7 +85,6 @@ fun AppsScreen(
     onRemoveApp: (String) -> Unit,
     onBuiltInLongPress: () -> Unit,
     onAdd: () -> Unit,
-    onRefreshBuiltIn: () -> Unit,
 ) {
     val context = LocalContext.current
     val installedMap = installed.associateBy { it.pkg }
@@ -377,18 +376,6 @@ fun AppsScreen(
                                 },
                             )
                         }
-                    }
-                }
-
-                // 内置规则的类名会随应用版本失效，给一个不用等发版的手动刷新入口
-                item {
-                    GroupCard(modifier = Modifier.padding(top = 6.dp)) {
-                        BasicComponent(
-                            title = "更新内置规则",
-                            summary = "按当前版本刷新内置应用的规则与白名单",
-                            endActions = { NxbArrow() },
-                            onClick = onRefreshBuiltIn,
-                        )
                     }
                 }
 
