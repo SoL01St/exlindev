@@ -164,58 +164,11 @@ class ChooserPosProvider : ContentProvider() {
                 Bundle().apply { putBoolean(KEY_OK, ok) }
             }
 
-            METHOD_WHITELIST -> whitelist(ctx, extras)
-
             else -> null
         }
     }
 
     private fun logFile(ctx: android.content.Context) = java.io.File(ctx.filesDir, "hook.log")
-
-    /**
-     * 胶囊左半边长按「别拦这个站点」。
-     *
-     * 宿主进程写不了模块配置（远程 prefs 只读），所以由这里代写：把 host 加进该应用的
-     * whiteUrls，顺带解掉 disabledWhiteUrls 里的同名项，立刻保存并下发。
-     * 宿主那边的 refreshConfig 600ms 重读一次配置，所以下一次点击就生效。
-     *
-     * 返回 code：ok（已写入且已下发）/ dup（本来就有）/ nopkg（该应用不在接管列表）/ bad（参数非法）。
-     */
-    private fun whitelist(ctx: Context, extras: Bundle?): Bundle {
-        val out = Bundle()
-        val pkg = extras?.getString(KEY_PKG).orEmpty().trim()
-        val host = extras?.getString(KEY_HOST).orEmpty().trim().lowercase().removePrefix("=")
-        if (pkg.isBlank() || pkg == ctx.packageName || !isValidHost(host)) {
-            out.putString(KEY_CODE, "bad")
-            out.putBoolean(KEY_OK, false)
-            return out
-        }
-        val store = RuleStore(ctx)
-        val list = store.load()
-        val app = list.firstOrNull { it.packageName == pkg }
-        if (app == null) {
-            out.putString(KEY_CODE, "nopkg")
-            out.putBoolean(KEY_OK, false)
-            return out
-        }
-        if (app.whiteUrls.any { it.trim().removePrefix("=").equals(host, ignoreCase = true) }) {
-            out.putString(KEY_CODE, "dup")
-            out.putBoolean(KEY_OK, true)
-            return out
-        }
-        app.whiteUrls.add(host)
-        app.disabledWhiteUrls.removeAll { it.trim().removePrefix("=").equals(host, ignoreCase = true) }
-        store.save(list)
-        val ok = ScopeManager.publishConfig(ctx, store.exportJson(list))
-        out.putString(KEY_CODE, "ok")
-        out.putBoolean(KEY_OK, ok)
-        return out
-    }
-
-    /** 只接受「像域名」的东西：带点、无空白、无路径，避免把整条 URL 塞进白名单。 */
-    private fun isValidHost(host: String): Boolean =
-        host.length in 3..128 && host.contains('.') &&
-            host.none { it.isWhitespace() || it == '/' || it == '\\' || it == '=' }
 
     /** 删除一行日志；超过 256 KB 时只留后半截，避免无限增长。 */
     /**
@@ -355,12 +308,6 @@ class ChooserPosProvider : ContentProvider() {
         const val METHOD_LOG_APPEND = "log_append"
         const val METHOD_LOG_CLEAR = "log_clear"
         const val KEY_LINE = "line"
-
-        /** 胶囊左半边长按「别拦这个站点」：把域名加进当前应用的白名单。 */
-        const val METHOD_WHITELIST = "whitelist"
-        const val KEY_PKG = "pkg"
-        const val KEY_HOST = "host"
-        const val KEY_CODE = "code"
 
         /** 同一链接 1.5 秒内只弹一次气泡。 */
         private const val SHOW_DEDUP_MS = 1500L

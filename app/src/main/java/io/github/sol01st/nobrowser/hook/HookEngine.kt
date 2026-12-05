@@ -1702,11 +1702,6 @@ internal object HookEngine {
                 if (rightSide) {
                     runCatching { dialog.dismiss() }
                     openExternal(activity, url)
-                } else {
-                    // 长按左半边不动松手 = 「别再拦这个站点」：加进该应用白名单，本次也放行。
-                    // 语义上贴着左半边那个「应用内打开」，但更彻底：以后这个域名都不拦。
-                    runCatching { dialog.dismiss() }
-                    allowlistSite(activity, url, origin, openInside)
                 }
             }
 
@@ -1831,69 +1826,6 @@ internal object HookEngine {
                     android.widget.Toast.LENGTH_LONG,
                 ).show()
             }
-        }
-    }
-
-    /**
-     * 胶囊左半边长按：把当前链接的域名加进这个应用的白名单，以后同域名直接放行。
-     *
-     * 配置只有主进程能写（远程 prefs 在宿主进程里只读），所以借 provider 转一手：
-     * 主进程写完立刻下发，宿主侧的 refreshConfig 会在 600ms 内重读一次配置。
-     *
-     * 不管写入结果如何，这次都照「应用内打开」放行——不能因为顺手点了个白名单把链接吞掉。
-     */
-    private fun allowlistSite(
-        activity: Activity,
-        url: String,
-        origin: Intent,
-        openInside: (() -> Unit)?,
-    ) {
-        val host = runCatching { Uri.parse(url).host }.getOrNull()?.lowercase()
-        if (host.isNullOrBlank() || !host.contains('.')) {
-            toast(activity, "这个链接没有域名，没法加白名单")
-            return
-        }
-        val out = runCatching {
-            activity.contentResolver.call(
-                chooserPosUri,
-                "whitelist",
-                null,
-                Bundle().apply {
-                    putString("pkg", activity.packageName)
-                    putString("host", host)
-                },
-            )
-        }.getOrNull()
-        val code = out?.getString("code")
-        val applied = out?.getBoolean("ok", false) == true
-        toast(
-            activity,
-            when (code) {
-                "ok" -> if (applied) {
-                    "已加入白名单，今后不再拦截 $host"
-                } else {
-                    "已加入白名单，但配置下发失败，重启该应用后生效"
-                }
-                "dup" -> "$host 已在白名单里"
-                "nopkg" -> "这个应用不在接管列表里，没法加白名单"
-                "bad" -> "加白名单失败：域名不可用"
-                else -> "加白名单失败：模块没有响应"
-            },
-        )
-        i("allowlist host=$host pkg=${activity.packageName} code=$code applied=$applied")
-        if (openInside != null) {
-            runCatching { openInside() }.onFailure { XLog.w("allowlist open inside failed", it) }
-        } else {
-            runCatching {
-                activity.startActivity(Intent(origin).putExtra(Constants.EXTRA_GUARD, true))
-            }.onFailure { XLog.w("allowlist reopen failed", it) }
-        }
-    }
-
-    /** 轻量提示：失败就算了，不能让一次 Toast 把拦截链路带崩。 */
-    private fun toast(activity: Activity, msg: String) {
-        runCatching {
-            android.widget.Toast.makeText(activity, msg, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
