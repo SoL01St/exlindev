@@ -44,7 +44,7 @@ object DefaultRules {
       "rules": [
         { "activityName": "com.tencent.mm.ui.chatting.ChattingUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "com.tencent.mm.ui.LauncherUI", "extrasKey": "rawUrl", "scope": "caller" },
-        { "activityName": "com.tencent.mm.plugin.sns.ui.SnsTimeLineUI", "extrasKey": "rawUrl", "scope": "caller" },
+        { "activityName": "com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "com.tencent.mm.plugin.sns.ui.SnsBrowseUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "*WebViewUI", "extrasKey": "ExDat", "scope": "target" }
@@ -104,8 +104,8 @@ object DefaultRules {
         { "activityName": "com.alibaba.alimei.mail.activity.MailDetailV6Activity", "extrasKey": "ExAuto", "scope": "caller" },
         { "activityName": "com.alibaba.lightapp.runtime.activity.CommonWebViewActivity", "extrasKey": "ExDat", "scope": "target" },
         { "activityName": "com.alibaba.android.dingtalkim.views.immerse.ImmerseContainerActivityV2", "extrasKey": "ExDat", "scope": "target" },
-        { "activityName": "com.alibaba.android.rimet.biz.BrowserActivity", "extrasKey": "ExDat", "scope": "target" },
-        { "activityName": "com.alibaba.android.rimet.biz.BrowserActivity", "extrasKey": "ExDat", "scope": "caller" },
+        { "activityName": "com.alibaba.android.userkit.userbrowser.activity.UserBrowserActivity", "extrasKey": "ExDat", "scope": "target" },
+        { "activityName": "com.alibaba.android.userkit.userbrowser.activity.UserBrowserActivity", "extrasKey": "ExDat", "scope": "caller" },
         { "activityName": "com.alibaba.lightapp.runtime.activity.CommonWebViewActivity", "extrasKey": "ExDat", "scope": "caller" }
       ],
       "whiteUrl": [ "aliwork.com", "dingtalk.com" ]

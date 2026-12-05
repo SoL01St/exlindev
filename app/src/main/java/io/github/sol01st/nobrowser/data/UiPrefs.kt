@@ -12,10 +12,13 @@ object UiPrefs {
     private const val KEY_LOG_AUTO_REFRESH = "log_auto_refresh"
     private const val KEY_LOGGING = "logging_enabled"
 
-    /** 模块日志页是否自动刷新，默认开启。 */
-    fun autoRefresh(context: Context): Boolean =
-        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .getBoolean(KEY_LOG_AUTO_REFRESH, true)
+    /**
+     * 模块日志页是否自动刷新。
+     *
+     * 恒为 true：日志开关去掉后没有「关闭」这条路径，留着开关只会让页面看着像能停。
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun autoRefresh(context: Context): Boolean = true
 
     /** 同步落盘：页面可能马上被销毁，apply() 有丢写风险。 */
     fun setAutoRefresh(context: Context, value: Boolean) {
@@ -25,17 +28,20 @@ object UiPrefs {
             .commit()
     }
 
-    /** 日志总开关：关掉后宿主进程不再写判定日志，App 侧也停止自动刷新。默认开启。 */
-    fun logging(context: Context): Boolean =
-        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .getBoolean(KEY_LOGGING, true)
+    /**
+     * 日志总开关：恒为 true。
+     *
+     * 以前是个开关，默认开。但日志是「出了事才能建的现场」：关掉之后失效规则、异常堆栈、
+     * 拦截原因全部消失，用户再想排查就得先想起来自己关过它。配置里的 logging 字段仍然
+     * 照常下发布尔值（恒 true），宿主侧的 loggingEnabled 保持恒真。
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun logging(context: Context): Boolean = true
 
+    /** 兼容旧调用：日志已固定开启，这里什么也不写。 */
+    @Suppress("UNUSED_PARAMETER")
     fun setLogging(context: Context, value: Boolean) {
-        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_LOGGING, value)
-            .putBoolean(KEY_LOG_AUTO_REFRESH, value)
-            .commit()
+        // 已固定开启
     }
 
     private const val KEY_HIDE_RECENTS = "hide_recents"

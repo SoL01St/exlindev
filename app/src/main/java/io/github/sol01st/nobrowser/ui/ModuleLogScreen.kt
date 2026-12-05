@@ -48,9 +48,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.sol01st.nobrowser.data.ModuleLog
 import io.github.sol01st.nobrowser.data.ModuleLogEntry
-import io.github.sol01st.nobrowser.data.RuleStore
-import io.github.sol01st.nobrowser.data.ScopeManager
-import io.github.sol01st.nobrowser.data.UiPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,8 +93,7 @@ private fun sameLog(a: ModuleLogEntry, b: ModuleLogEntry): Boolean =
 /**
  * 模块日志页：把 HookEngine 的判定日志（拦截 / 各种放行原因）列出来，只读，不改规则。
  *
- * 顶部是「日志记录」总开关：关掉后宿主进程不再写日志，同时停止本页的自动刷新。
- * 右上角刷新图标手动拉一次，⋮ 里是次要操作。
+ * 日志恒定开启（不再提供开关），页面每 3 秒自动拉一次；⋮ 里是次要操作。
  * 数据来自宿主进程推回来的 hook.log，不需要 root；有 root 时会额外读 logcat 补历史。
  */
 @Composable
@@ -106,7 +102,6 @@ fun ModuleLogScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pm = remember { context.packageManager }
-    val store = remember { RuleStore(context) }
 
     var loading by remember { mutableStateOf(false) }
     var rootOk by remember { mutableStateOf(true) }
@@ -114,8 +109,6 @@ fun ModuleLogScreen(onBack: () -> Unit) {
     var interceptedOnly by remember { mutableStateOf(false) }
     // 0 = 点击（被接管应用里的拦截/放行），1 = 复制（气泡直达）
     var tab by remember { mutableIntStateOf(0) }
-    var autoRefresh by remember { mutableStateOf(UiPrefs.autoRefresh(context)) }
-    var logging by remember { mutableStateOf(UiPrefs.logging(context)) }
     var loaded by remember { mutableStateOf(false) }
 
     // 包名 → 应用名缓存，避免每条记录都去问 PackageManager
@@ -172,21 +165,6 @@ fun ModuleLogScreen(onBack: () -> Unit) {
         HintState.show(if (ok) "已导出 ${shown.size} 条日志" else "导出失败")
     }
 
-    /** 日志总开关变化后，把新配置推给宿主进程（它们下次拦截时会自动重载）。 */
-    fun applyLogging(next: Boolean) {
-        logging = next
-        UiPrefs.setLogging(context, next)
-        autoRefresh = next
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                ScopeManager.publishConfig(context, store.exportJson(store.load()))
-            }
-            if (!ok) {
-                HintState.show("配置下发失败：LSPosed 未连接")
-            }
-        }
-    }
-
     fun refresh() {
         if (loading) return
         loading = true
@@ -199,16 +177,12 @@ fun ModuleLogScreen(onBack: () -> Unit) {
         }
     }
 
-    // 自动刷新：开着的时候每 3 秒拉一次，点完链接切回这个页面就能直接看到新记录
-    LaunchedEffect(autoRefresh) {
-        if (!autoRefresh) return@LaunchedEffect
+    // 每 3 秒拉一次：点完链接切回这个页面就能直接看到新记录
+    LaunchedEffect(Unit) {
         while (true) {
             refresh()
             kotlinx.coroutines.delay(3000)
         }
-    }
-    LaunchedEffect(Unit) {
-        if (!autoRefresh) refresh()
     }
 
     // 两项各自记滚动位置：点击那栏动辄上百条，切到复制再切回来不能跳回顶部
@@ -307,22 +281,6 @@ fun ModuleLogScreen(onBack: () -> Unit) {
                 )
             }
 
-            item {
-                GroupCard {
-                    BasicComponent(
-                        title = "日志记录",
-                        summary = if (logging) {
-                            "正在记录，日志会自动刷新"
-                        } else {
-                            "已关闭，不再写日志，也不再自动刷新"
-                        },
-                        endActions = {
-                            Switch(checked = logging, onCheckedChange = { applyLogging(it) })
-                        },
-                    )
-                }
-            }
-
             if (loaded && shown.isEmpty()) {
                 item {
                     AppText(
@@ -332,7 +290,7 @@ fun ModuleLogScreen(onBack: () -> Unit) {
                                     "只有经手过气泡的复制才会记在这里。"
 
                             !rootOk ->
-                                "还没有记录。到微信等被接管的应用里点一次链接，再回来看；日志开关关着时不会记。"
+                                "还没有记录。\n\n到微信等被接管的应用里点一次链接，再回到这一页就会出现。"
 
                             clickLogs.isEmpty() ->
                                 "还没有判定记录。\n\n到任一被接管的应用里点一次链接，再回到这一页会自动出现。"

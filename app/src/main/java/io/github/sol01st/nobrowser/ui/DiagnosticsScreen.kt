@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,7 +28,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,6 +47,8 @@ import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.TopAppBarState
 import top.yukonga.miuix.kmp.glass.GlassIconButton
+import top.yukonga.miuix.kmp.glass.GlassPopup
+import top.yukonga.miuix.kmp.glass.GlassPopupItem
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
 import java.text.SimpleDateFormat
@@ -87,6 +93,9 @@ fun DiagnosticsScreen(
     var issues by remember { mutableStateOf<List<String>>(emptyList()) }
     /** 展开明细的应用包名。 */
     var expanded by remember { mutableStateOf<Set<String>>(emptySet()) }
+    /** 右上角「更多」菜单：导出 / 清空 / 重新核对都收在这里，列表底部不再放操作区。 */
+    var menuShow by remember { mutableStateOf(false) }
+    var menuBounds by remember { mutableStateOf(Rect.Zero) }
 
     fun reload() {
         scope.launch {
@@ -177,6 +186,50 @@ fun DiagnosticsScreen(
         navigationIcon = {
             GlassIconButton(onClick = onBack) {
                 Icon(Icons.Default.ArrowBack, contentDescription = "返回")
+            }
+        },
+        actions = {
+            GlassIconButton(
+                onClick = { menuShow = true },
+                modifier = Modifier.onGloballyPositioned { menuBounds = it.boundsInWindow() },
+            ) {
+                Icon(Icons.Default.MoreVert, contentDescription = "更多")
+            }
+        },
+        overlay = { bd ->
+            if (menuShow) {
+                GlassPopup(
+                    show = true,
+                    onDismissRequest = { menuShow = false },
+                    anchorBounds = menuBounds,
+                    backdrop = bd,
+                ) {
+                    GlassPopupItem(
+                        text = "导出诊断报告",
+                        summary = "自检结果 + 日志尾部",
+                        onClick = {
+                            menuShow = false
+                            exportLauncher.launch(defaultReportName())
+                        },
+                    )
+                    GlassPopupItem(
+                        text = "清空日志",
+                        summary = "删除 hook.log，不影响规则",
+                        onClick = {
+                            menuShow = false
+                            clearLog()
+                        },
+                    )
+                    GlassPopupItem(
+                        text = "重新核对",
+                        summary = "应用刚更新过时用这个",
+                        onClick = {
+                            menuShow = false
+                            loaded = false
+                            reload()
+                        },
+                    )
+                }
             }
         },
     ) { barHeight ->
@@ -289,36 +342,6 @@ fun DiagnosticsScreen(
                             }
                         }
                     }
-                }
-            }
-
-            // ===== 操作 =====
-            item { SmallTitle("操作") }
-            item {
-                GroupCard {
-                    BasicComponent(
-                        title = "导出诊断报告",
-                        summary = "规则自检结果 + 日志尾部，保存为 txt",
-                        endActions = { NxbArrow() },
-                        onClick = { exportLauncher.launch(defaultReportName()) },
-                    )
-                    GroupDivider()
-                    BasicComponent(
-                        title = "清空日志",
-                        summary = "删除 hook.log，不影响规则",
-                        endActions = { NxbArrow() },
-                        onClick = { clearLog() },
-                    )
-                    GroupDivider()
-                    BasicComponent(
-                        title = "重新核对",
-                        summary = "应用刚更新过时用这个",
-                        endActions = { NxbArrow() },
-                        onClick = {
-                            loaded = false
-                            reload()
-                        },
-                    )
                 }
             }
 
