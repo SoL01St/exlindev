@@ -43,7 +43,6 @@ object DefaultRules {
       "askEachTime": true,
       "rules": [
         { "activityName": "com.tencent.mm.ui.chatting.ChattingUI", "extrasKey": "rawUrl", "scope": "caller" },
-        { "activityName": "com.tencent.mm.ui.LauncherUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI", "extrasKey": "rawUrl", "scope": "caller" },
         { "activityName": "com.tencent.mm.plugin.sns.ui.SnsBrowseUI", "extrasKey": "rawUrl", "scope": "caller" },

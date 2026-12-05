@@ -363,13 +363,19 @@ internal object HookEngine {
                             // 只信 who 会把「聊天里点链接」判成来源不匹配而放行。
                             // 绝不能拿「要启动的那个 Activity」当发起方，那是目标不是来源。
                             val whoActivity = who as? Activity
-                            val owner = if (whoActivity != null &&
-                                app.callerRules().any { it.matches(whoActivity.javaClass.name) }
-                            ) {
+                            val whoName = whoActivity?.javaClass?.name
+                            val matchedWho = whoName != null &&
+                                app.callerRules().any { it.matches(whoName) }
+                            // 微信的 LauncherUI 同时承载「微信/通讯录/发现/我」四个 tab，
+                            // 拿它当发起方会把发现页、购物、游戏里点的链接也算成聊天入口。
+                            // 这种 who 一律改用栈顶：聊天页在栈顶时仍然命中 ChattingUI。
+                            val owner: Activity = if (whoName == MAIN_SHELL) {
+                                topActivity() ?: whoActivity
+                            } else if (whoActivity != null && matchedWho) {
                                 whoActivity
                             } else {
-                                topActivity() ?: whoActivity ?: return chain.proceed()
-                            }
+                                topActivity() ?: whoActivity
+                            } ?: return chain.proceed()
                             val caller = owner.javaClass.name
                             val bundle = if (bundleAt >= 0) args.getOrNull(bundleAt) as? Bundle else null
                             val result = handleIntent(app, owner, intent, bundle, caller)
@@ -717,6 +723,9 @@ internal object HookEngine {
 
     /** 同一条 Intent 的判定结果只保留这么久；超过就当没判过。 */
     private const val HANDLED_TTL_MS = 3000L
+
+    /** 微信常驻主界面：四个 tab 都在它里面，不能当「内容场景」的发起方。 */
+    private const val MAIN_SHELL = "com.tencent.mm.ui.LauncherUI"
 
     /**
      * @return true 表示这个 Intent 已经判定过，调用方应直接放行。
